@@ -1,0 +1,9 @@
+services:
+  llamactl:
+    build:
+      context: .
+      target: runtime
+    image: llamactl:local
+    command: tui
+    stdin_open: true
+    tty: true

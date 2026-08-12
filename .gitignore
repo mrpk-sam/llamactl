@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+screenshots/
+workspace/
+*.bak-*
+.env
+*.env
+llama-swap.env
+*.gguf
