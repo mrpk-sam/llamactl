@@ -1,6 +1,7 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -38,6 +39,8 @@ class ConfigTests(unittest.TestCase):
 class ManageTests(unittest.TestCase):
     def test_derive_model_name(self):
         self.assertEqual(manage.derive_model_name("Qwen_3.5-Q4_K_M.gguf"), "qwen-3-5")
+        self.assertEqual(manage.derive_model_name("Qwen3-4B.IQ4_XS.gguf"), "qwen3-4b")
+        self.assertEqual(manage.derive_model_name("Gemma-4B-BF16.GGUF"), "gemma-4b")
 
     def test_verify_gguf_header(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -47,6 +50,42 @@ class ManageTests(unittest.TestCase):
             invalid.write_bytes(b"nope")
             self.assertTrue(manage.verify_gguf_header(str(valid)))
             self.assertFalse(manage.verify_gguf_header(str(invalid)))
+
+    def test_search_hf_gguf_returns_pinned_download_options(self):
+        search_response = [{
+            "id": "example/Qwen-GGUF",
+            "sha": "abc123",
+            "downloads": 42,
+            "private": False,
+            "gated": False,
+            "siblings": [
+                {"rfilename": "Qwen-Q4_K_M.gguf"},
+                {"rfilename": "Qwen-mmproj.gguf"},
+                {"rfilename": "Qwen-00001-of-00002.gguf"},
+                {"rfilename": "README.md"},
+            ],
+        }]
+        detail_response = {"siblings": [
+            {"rfilename": "Qwen-Q4_K_M.gguf", "size": 4_294_967_296},
+        ]}
+        with patch.object(manage, "_hf_get_json", side_effect=[search_response, detail_response]) as get:
+            results = manage.search_hf_gguf("Qwen", limit=10)
+
+        self.assertEqual(len(results), 1)
+        result = results[0]
+        self.assertEqual(result.quantization, "Q4_K_M")
+        self.assertEqual(result.size_bytes, 4_294_967_296)
+        self.assertEqual(
+            result.url,
+            "https://huggingface.co/example/Qwen-GGUF/resolve/abc123/Qwen-Q4_K_M.gguf?download=true",
+        )
+        self.assertIn("4.0 GiB", result.display_label)
+        self.assertIn("filter=gguf", get.call_args_list[0].args[0])
+
+    def test_gguf_url_helpers_handle_download_query(self):
+        url = "https://huggingface.co/example/model/resolve/main/My%20Model-Q8_0.gguf?download=true"
+        self.assertTrue(manage.is_gguf_url(url))
+        self.assertEqual(manage.gguf_filename_from_url(url), "My Model-Q8_0.gguf")
 
 
 class ExportTests(unittest.TestCase):

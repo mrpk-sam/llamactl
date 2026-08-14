@@ -116,11 +116,11 @@ ends with the <code>401 / 200</code> auth verification.</p>
 <tr><td>Health-check all</td><td>ping every model; 200 = healthy</td></tr>
 <tr><td>freegpu</td><td>unload all models, report VRAM freed</td></tr>
 <tr><td>clearvram</td><td>freegpu + any extra unload endpoints</td></tr>
-<tr><td>addmodel</td><td>paste a GGUF URL → downloads locally, pins <code>-m</code>, auto-sets flags by model type, dup-safe, backs up the config</td></tr>
+<tr><td>Search HF</td><td>search by model name, then choose a standalone public GGUF by quantization and size; direct GGUF URLs also work</td></tr>
 </table>
-<p class="note">addmodel always downloads to a local file and pins <code>-m</code> to it — never a bare
-<code>-hf</code> repo (which can silently grab the wrong file when a repo changes). After adding,
-restart llama-swap to pick it up.</p>
+<p class="note">The selected file is downloaded locally from a commit-pinned URL and
+<code>-m</code> points to that file — never a bare <code>-hf</code> repo (which can silently grab the
+wrong file when a repo changes). After adding, restart llama-swap to pick it up.</p>
 
 <h3 id="tuner">5.4 Tuner</h3>
 <p>Auto-tunes <code>--n-cpu-moe</code> for a MoE model by probing real VRAM.</p>

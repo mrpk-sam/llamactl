@@ -161,10 +161,11 @@ class ModelsScreen(Static):
             yield Button("Health-check all", id="m-check")
             yield Button("freegpu", id="m-free", variant="warning")
             yield Button("clearvram", id="m-clear", variant="warning")
-        yield Label("Add model by GGUF URL (downloads local, pins -m, auto-flags by type):")
+        yield Label("Search Hugging Face for a model, then choose a GGUF file to download:")
         with Horizontal():
-            yield Input(placeholder="https://huggingface.co/…/model-Q4_K_M.gguf", id="m-url")
-            yield Button("addmodel", id="m-add", variant="success")
+            yield Input(placeholder="Qwen3 4B, Gemma 3… or a direct GGUF URL", id="m-query")
+            yield Button("Search HF", id="m-search", variant="success")
+        yield Select([], prompt="Choose a GGUF result", id="m-result", disabled=True)
         yield Log(id="m-log", highlight=True)
 
     def on_mount(self):
@@ -202,17 +203,65 @@ class ModelsScreen(Static):
             mark = "OK" if code == 200 else f"FAIL({code})"
             self.app.call_from_thread(log.write_line, f"  {name}: {mark}")
 
-    @on(Button.Pressed, "#m-add")
-    def _add(self):
-        url = self.query_one("#m-url", Input).value.strip()
-        if url:
-            self._do_add(url)
+    @on(Button.Pressed, "#m-search")
+    def _search(self):
+        if self.query_one("#m-search", Button).disabled:
+            return
+        query = self.query_one("#m-query", Input).value.strip()
+        if not query:
+            return
+        if manage.is_gguf_url(query):
+            self._do_add(query)
+            return
+        self.query_one("#m-search", Button).disabled = True
+        select = self.query_one("#m-result", Select)
+        select.set_options([])
+        select.disabled = True
+        self._do_search(query)
+
+    @on(Input.Submitted, "#m-query")
+    def _submit_search(self):
+        self._search()
+
+    @work(thread=True)
+    def _do_search(self, query: str):
+        log = self.query_one("#m-log", Log)
+        self.app.call_from_thread(log.write_line, f"searching Hugging Face for '{query}'…")
+        try:
+            results = manage.search_hf_gguf(query)
+        except RuntimeError as error:
+            self.app.call_from_thread(self._show_search_error, str(error))
+            return
+        self.app.call_from_thread(self._show_search_results, results)
+
+    def _show_search_error(self, message: str):
+        self.query_one("#m-search", Button).disabled = False
+        self.query_one("#m-log", Log).write_line(f"search failed: {message}")
+
+    def _show_search_results(self, results: list[manage.HFGGUFFile]):
+        button = self.query_one("#m-search", Button)
+        select = self.query_one("#m-result", Select)
+        button.disabled = False
+        select.set_options([(result.display_label, result.url) for result in results])
+        select.disabled = not results
+        log = self.query_one("#m-log", Log)
+        if results:
+            log.write_line(f"found {len(results)} GGUF options; choose one to download")
+        else:
+            log.write_line("no standalone public GGUF files found")
+
+    @on(Select.Changed, "#m-result")
+    def _select_result(self, event: Select.Changed):
+        if event.value is Select.NULL:
+            return
+        self.query_one("#m-result", Select).disabled = True
+        self._do_add(str(event.value))
 
     @work(thread=True)
     def _do_add(self, url: str):
         log = self.query_one("#m-log", Log)
         def emit(msg): self.app.call_from_thread(log.write_line, msg)
-        filename = url.split("/")[-1]
+        filename = manage.gguf_filename_from_url(url)
         name = manage.derive_model_name(filename)
         emit(f"model name -> {name}")
         path = manage.download_gguf(url, STATE.plan.models_dir, log=emit,
@@ -279,7 +328,7 @@ class LlamactlApp(App):
     DataTable { height: auto; max-height: 15; margin: 1 2; }
     Horizontal { height: auto; }
     Button { margin: 1 1; }
-    Input { margin: 1 1; width: 1fr; }
+    Input, Select { margin: 1 1; width: 1fr; }
     Label { margin: 1 2; }
     """
     BINDINGS = [("q", "quit", "Quit"), ("r", "refresh", "Refresh")]

@@ -72,8 +72,9 @@ TUI (default) — four tabs:
 - **Setup** — review the install plan, **Dry-run** (touches nothing), then
   **Install**.
 - **Models** — live model list; `freegpu` / `clearvram` / health-check
-  buttons; `addmodel` by GGUF URL (downloads locally, pins `-m`, auto-flags by
-  model type, dup-safe, backs up the config).
+  buttons; search Hugging Face by model name, choose a public standalone GGUF
+  by quantization and size, then download locally and pin `-m`. Direct GGUF
+  URLs also work. Config updates remain type-aware, dup-safe, and backed up.
 - **Tuner** — auto-tune `--n-cpu-moe` for a MoE model against live VRAM.
 
 CLI:

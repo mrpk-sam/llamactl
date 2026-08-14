@@ -17,6 +17,8 @@ import re
 import shutil
 import subprocess
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -167,21 +169,175 @@ def modelcheck(client: SwapClient) -> list[tuple[str, int]]:
 # ----------------------------------------------------------------------------
 QUANT_SUFFIXES = ["-Q4_K_M", "-Q5_K_M", "-Q6_K", "-Q8_0", "-UD-Q4_K_XL",
                   "-Q4_K_S", "-Q3_K_M", "-MXFP4", "-mxfp4", "-q8_0", "-q4_k_m"]
+HF_API_BASE = "https://huggingface.co/api"
+HF_BASE = "https://huggingface.co"
+_GGUF_SHARD = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
+_QUANT = re.compile(
+    r"(?:^|[-_.])((?:UD-)?(?:IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|"
+    r"MXFP\d+(?:_[A-Z0-9]+)*|BF16|F16|F32))(?:[-_.]|$)",
+    re.IGNORECASE,
+)
+_QUANT_SUFFIX = re.compile(
+    r"[-_.](?:UD-)?(?:IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|"
+    r"MXFP\d+(?:_[A-Z0-9]+)*|BF16|F16|F32)$",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True)
+class HFGGUFFile:
+    """One directly downloadable, single-file GGUF search result."""
+    repo_id: str
+    filename: str
+    url: str
+    revision: str
+    size_bytes: int | None = None
+    downloads: int = 0
+
+    @property
+    def quantization(self) -> str:
+        match = _QUANT.search(self.filename)
+        return match.group(1).upper() if match else "GGUF"
+
+    @property
+    def display_label(self) -> str:
+        size = format_file_size(self.size_bytes)
+        return f"{self.filename}  ({self.quantization}, {size}) — {self.repo_id}"
+
+
+def format_file_size(size_bytes: int | None) -> str:
+    if size_bytes is None:
+        return "size unknown"
+    size = float(size_bytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if size < 1024 or unit == "TiB":
+            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
+        size /= 1024
+    return f"{size_bytes} B"
+
+
+def _hf_get_json(url: str, timeout: int = 20):
+    request = urllib.request.Request(url, headers={"User-Agent": "llamactl/0.1.0"})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except urllib.error.HTTPError as error:
+        raise RuntimeError(f"Hugging Face returned HTTP {error.code}") from error
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        raise RuntimeError(f"could not reach Hugging Face: {error}") from error
+
+
+def _is_standalone_gguf(filename: str) -> bool:
+    lower = filename.lower()
+    return (
+        lower.endswith(".gguf")
+        and not _GGUF_SHARD.search(filename)
+        and not any(word in lower for word in ("mmproj", "projector", "adapter"))
+    )
+
+
+def search_hf_gguf(query: str, limit: int = 40, repo_limit: int = 8) -> list[HFGGUFFile]:
+    """
+    Search public Hugging Face model repos and return standalone GGUF files.
+
+    Download URLs are pinned to the repo SHA returned by the search API, so a
+    later repo update cannot silently change the selected model.
+    """
+    query = query.strip()
+    if not query:
+        return []
+
+    params = urllib.parse.urlencode({
+        "search": query,
+        "filter": "gguf",
+        "sort": "downloads",
+        "direction": "-1",
+        "limit": repo_limit,
+        "full": "true",
+    })
+    models = _hf_get_json(f"{HF_API_BASE}/models?{params}")
+    if not isinstance(models, list):
+        raise RuntimeError("Hugging Face returned an unexpected search response")
+
+    results: list[HFGGUFFile] = []
+    seen: set[tuple[str, str]] = set()
+    for model in models:
+        if not isinstance(model, dict) or model.get("private") or model.get("gated"):
+            continue
+        repo_id = model.get("id") or model.get("modelId")
+        revision = model.get("sha") or "main"
+        if not isinstance(repo_id, str) or not isinstance(revision, str):
+            continue
+
+        names = [
+            item.get("rfilename")
+            for item in model.get("siblings", [])
+            if isinstance(item, dict) and isinstance(item.get("rfilename"), str)
+        ]
+        names = [name for name in names if _is_standalone_gguf(name)]
+        if not names:
+            continue
+
+        sizes: dict[str, int] = {}
+        repo_path = urllib.parse.quote(repo_id, safe="/")
+        try:
+            detail = _hf_get_json(f"{HF_API_BASE}/models/{repo_path}?blobs=true")
+            for item in detail.get("siblings", []) if isinstance(detail, dict) else []:
+                name, size = item.get("rfilename"), item.get("size")
+                if isinstance(name, str) and isinstance(size, int):
+                    sizes[name] = size
+        except RuntimeError:
+            # Search results remain useful even if the optional size lookup fails.
+            pass
+
+        downloads = model.get("downloads") if isinstance(model.get("downloads"), int) else 0
+        for filename in names:
+            key = (repo_id, filename)
+            if key in seen:
+                continue
+            seen.add(key)
+            file_path = urllib.parse.quote(filename, safe="/")
+            rev_path = urllib.parse.quote(revision, safe="")
+            results.append(HFGGUFFile(
+                repo_id=repo_id,
+                filename=filename,
+                url=f"{HF_BASE}/{repo_path}/resolve/{rev_path}/{file_path}?download=true",
+                revision=revision,
+                size_bytes=sizes.get(filename),
+                downloads=downloads,
+            ))
+            if len(results) >= limit:
+                return results
+    return results
 
 
 def derive_model_name(filename: str) -> str:
     """Strip .gguf + quant suffix, lowercase, tidy separators. Mirrors the alias."""
     name = filename
-    if name.endswith(".gguf"):
+    if name.lower().endswith(".gguf"):
         name = name[:-5]
-    for suf in QUANT_SUFFIXES:
-        if name.endswith(suf):
-            name = name[: -len(suf)]
-            break
+    stripped = _QUANT_SUFFIX.sub("", name)
+    if stripped != name:
+        name = stripped
+    else:
+        for suf in QUANT_SUFFIXES:
+            if name.endswith(suf):
+                name = name[: -len(suf)]
+                break
     name = name.lower().replace("_", "-").replace(".", "-")
     # collapse repeats
     name = re.sub(r"-{2,}", "-", name).strip("-")
     return name
+
+
+def gguf_filename_from_url(url: str) -> str:
+    """Return the decoded filename from a direct or generated GGUF URL."""
+    return Path(urllib.parse.unquote(urllib.parse.urlparse(url).path)).name
+
+
+def is_gguf_url(value: str) -> bool:
+    parsed = urllib.parse.urlparse(value)
+    return parsed.scheme in ("http", "https") and parsed.path.lower().endswith(".gguf")
 
 
 def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -> str | None:
@@ -190,14 +346,17 @@ def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -
     We ALWAYS download to a local path and pin -m to it — never bare -hf (repo drift
     is the bug that broke gpt-oss when the repo added eagle3 drafts).
     """
-    filename = url.split("/")[-1]
+    filename = gguf_filename_from_url(url)
+    if not filename.lower().endswith(".gguf"):
+        log("download URL does not point to a .gguf file")
+        return None
     dest = str(Path(models_dir) / filename)
     if dry_run:
-        log(f"[DRY] wget -c -O {dest} '{url}'")
+        log(f"[DRY] wget -c -O {dest} {url}")
         return dest
     Path(models_dir).mkdir(parents=True, exist_ok=True)
     log(f"downloading {filename} …")
-    out = subprocess.run(f"wget -c -O '{dest}' '{url}'", shell=True,
+    out = subprocess.run(["wget", "-c", "-O", dest, url],
                          capture_output=True, text=True, check=False)
     if out.returncode != 0:
         log(f"download failed: {out.stderr[-300:]}")
