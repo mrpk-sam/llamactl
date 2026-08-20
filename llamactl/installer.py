@@ -70,6 +70,9 @@ class InstallPlan:
     use_api_key: bool = True
     api_key: str = ""                 # generated if empty
     models: list[cfg.ModelSpec] = field(default_factory=list)
+    mode: cfg.DeploymentMode = cfg.DeploymentMode.SWAP
+    instances: list[cfg.ConcurrencyInstance] = field(default_factory=list)
+    cuda_arches: list[str] = field(default_factory=list)
     # llama-swap release
     swap_version: str = "latest"      # or pinned like "v240"
 
@@ -124,12 +127,42 @@ def step_check_prereqs(plan: InstallPlan, det: detect.Detected, r: Runner) -> St
         problems.append("no NVIDIA GPU detected (nvidia-smi missing/failed)")
     if not det.cuda.nvcc_present and not r.dry_run:
         problems.append("nvcc not found — install CUDA toolkit and set nvcc path")
+    pascal = (det.gpu.cuda_arch == "61" or (det.gpu.compute_cap or "").startswith("6.")
+              or any(
+        gpu.cuda_arch == "61" or (gpu.compute_cap or "").startswith("6.")
+        for gpu in det.gpus
+    ))
+    try:
+        cuda_major = int((det.cuda.nvcc_version or "0").split(".", 1)[0])
+    except ValueError:
+        cuda_major = 0
+    if pascal and cuda_major >= 13:
+        problems.append(
+            f"Pascal GPU detected with CUDA toolkit {det.cuda.nvcc_version}; CUDA 13+ "
+            "dropped Pascal support — install CUDA 12.x and point nvcc_path at it"
+        )
+    if plan.mode == cfg.DeploymentMode.CONCURRENCY:
+        if not plan.instances:
+            problems.append("concurrency mode needs at least one GPU/model instance assignment")
+        problems.extend(cfg.validate_concurrency_instances(plan.instances))
+        detected_indexes = {gpu.index for gpu in det.gpus}
+        unknown = sorted({instance.gpu_index for instance in plan.instances} - detected_indexes)
+        if unknown and det.gpu.present:
+            problems.append(f"assigned GPU indexes not detected: {', '.join(map(str, unknown))}")
     if det.gpu.present and det.gpu.cuda_arch and det.gpu.cuda_arch != plan.cuda_arch:
         # not fatal; just informative — user may have overridden
         pass
     if problems:
         return StepResult("prereqs", ok=False, message="; ".join(problems))
-    return StepResult("prereqs", ok=True, message="prereqs look OK")
+    notes = list(det.gpu.warnings)
+    for gpu in det.gpus:
+        advisory = cfg.pascal_quant_advisory(gpu.cuda_arch)
+        if advisory and advisory not in notes:
+            notes.append(advisory)
+    message = "prereqs look OK"
+    if notes:
+        message += "; " + "; ".join(notes)
+    return StepResult("prereqs", ok=True, message=message)
 
 
 def step_apt_deps(plan: InstallPlan, r: Runner) -> StepResult:
@@ -147,8 +180,9 @@ def step_build_llamacpp(plan: InstallPlan, r: Runner) -> StepResult:
         ok, out = r.sh(f"git clone https://github.com/ggml-org/llama.cpp {plan.llamacpp_src}")
         if not ok:
             return StepResult("build", ok=False, message="git clone failed", detail=out[-500:])
+    arches: str | list[str] = plan.cuda_arches or plan.cuda_arch
     cmds = cfg.render_build_commands(
-        cuda_arch=plan.cuda_arch, nvcc_path=plan.nvcc_path,
+        cuda_arch=arches, nvcc_path=plan.nvcc_path,
         src_dir=plan.llamacpp_src, gcc_compat=plan.gcc_compat,
     )
     # skip the apt line here (handled in step_apt_deps); run cmake+build
@@ -219,15 +253,17 @@ def step_write_env(plan: InstallPlan, r: Runner) -> StepResult:
 
 def step_write_units(plan: InstallPlan, r: Runner) -> StepResult:
     unit = cfg.render_llamaswap_unit(
-        plan.swap_bin, plan.config_path, plan.env_file,
+        plan.swap_bin, plan.config_path, plan.env_file if plan.use_api_key else None,
         listen=plan.listen, user=plan.user,
     )
     r.write_file(plan.swap_unit, unit, backup=True)
 
     # idle-cleanup script + service + timer
-    r.write_file(plan.cleanup_script, cfg.render_cleanup_script(plan.swap_url),
+    r.write_file(plan.cleanup_script, cfg.render_cleanup_script(
+                     plan.swap_url, use_api_key=plan.use_api_key),
                  mode=0o755, backup=True)
-    r.write_file(plan.cleanup_service, cfg.render_cleanup_service(plan.cleanup_script),
+    r.write_file(plan.cleanup_service, cfg.render_cleanup_service(
+                     plan.cleanup_script, plan.env_file if plan.use_api_key else None),
                  backup=True)
     r.write_file(plan.cleanup_timer, cfg.render_cleanup_timer(plan.cleanup_minutes),
                  backup=True)
@@ -266,6 +302,66 @@ def step_verify_auth(plan: InstallPlan, r: Runner) -> StepResult:
                               + ("(PASS)" if ok else "(FAIL)"))
 
 
+def _gpu_vram(det: detect.Detected, gpu_index: int) -> int | None:
+    return next((gpu.vram_mb for gpu in det.gpus if gpu.index == gpu_index), None)
+
+
+def step_write_concurrency_units(
+    plan: InstallPlan, det: detect.Detected, r: Runner,
+) -> StepResult:
+    for instance in plan.instances:
+        path = f"/etc/systemd/system/{instance.unit_name}"
+        unit = cfg.render_concurrency_unit(
+            instance, plan.server_bin, plan.env_file, user=plan.user,
+            gpu_vram_mb=_gpu_vram(det, instance.gpu_index),
+            use_api_key=plan.use_api_key,
+        )
+        r.write_file(path, unit, backup=True)
+    return StepResult(
+        "concurrency-units", ok=True,
+        message=f"wrote {len(plan.instances)} pinned llama-server units",
+    )
+
+
+def step_enable_concurrency(plan: InstallPlan, r: Runner) -> StepResult:
+    ok, detail = r.sh("sudo systemctl daemon-reload")
+    for instance in plan.instances:
+        enabled, output = r.sh(f"sudo systemctl enable --now {instance.unit_name}")
+        ok = ok and enabled
+        detail += output
+    return StepResult(
+        "concurrency-services", ok=ok,
+        message="concurrency instances enabled" if ok else "systemctl failed",
+        detail=detail[-800:],
+    )
+
+
+def step_verify_concurrency(plan: InstallPlan, r: Runner) -> StepResult:
+    if r.dry_run:
+        for instance in plan.instances:
+            r.log(f"[DRY] would GET {instance.base_url}/health with Bearer auth (expect 200)")
+        return StepResult("concurrency-verify", ok=True,
+                          message="(dry-run) instance health checks skipped")
+    time.sleep(2)
+    failures: list[str] = []
+    statuses: list[str] = []
+    for instance in plan.instances:
+        auth = (f" -H 'Authorization: Bearer {plan.api_key}'"
+                if plan.use_api_key else "")
+        _, output = r.sh(
+            f"curl -s -o /dev/null -w '%{{http_code}}'{auth} "
+            f"{instance.base_url}/health"
+        )
+        status = output.strip()
+        statuses.append(f"gpu{instance.gpu_index}:{status}")
+        if "200" not in status:
+            failures.append(f"gpu{instance.gpu_index}")
+    return StepResult(
+        "concurrency-verify", ok=not failures,
+        message="health: " + " ".join(statuses),
+    )
+
+
 # ----------------------------------------------------------------------------
 # Orchestration
 # ----------------------------------------------------------------------------
@@ -281,6 +377,16 @@ INSTALL_STEPS = [
     ("Verify auth (401/200)", step_verify_auth, False),
 ]
 
+CONCURRENCY_STEPS = [
+    ("Check prerequisites", step_check_prereqs, True),
+    ("Install build deps", step_apt_deps, False),
+    ("Build llama.cpp", step_build_llamacpp, False),
+    ("Write env/API key", step_write_env, False),
+    ("Write concurrency units", step_write_concurrency_units, True),
+    ("Enable concurrency services", step_enable_concurrency, False),
+    ("Verify instance health", step_verify_concurrency, False),
+]
+
 
 def run_install(plan: InstallPlan, det: detect.Detected | None = None,
                 dry_run: bool = True, log: Callable[[str], None] | None = None,
@@ -288,8 +394,13 @@ def run_install(plan: InstallPlan, det: detect.Detected | None = None,
     r = Runner(dry_run=dry_run, log=log)
     if det is None:
         det = detect.detect_all()
+    if plan.mode == cfg.DeploymentMode.CONCURRENCY and not plan.cuda_arches:
+        plan.cuda_arches = list(dict.fromkeys(
+            gpu.cuda_arch for gpu in det.gpus if gpu.cuda_arch
+        ))
+    steps = CONCURRENCY_STEPS if plan.mode == cfg.DeploymentMode.CONCURRENCY else INSTALL_STEPS
     results: list[StepResult] = []
-    for label, fn, needs_det in INSTALL_STEPS:
+    for label, fn, needs_det in steps:
         r.log(f"\n=== {label} ===")
         res = fn(plan, det, r) if needs_det else fn(plan, r)
         results.append(res)

@@ -20,7 +20,7 @@ fully unit-testable and safe to run anywhere.
 from __future__ import annotations
 
 import secrets
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from pathlib import Path
 
@@ -33,6 +33,11 @@ class ModelType(str, Enum):
     MOE = "moe"              # mixture-of-experts, needs --n-cpu-moe on small VRAM
     GEMMA = "gemma"          # needs --jinja + google sampling params
     DENSE_LARGE = "dense_large"  # dense but bigger than VRAM -> partial -ngl
+
+
+class DeploymentMode(str, Enum):
+    SWAP = "swap"
+    CONCURRENCY = "concurrency"
 
 
 # Sensible defaults; all overridable per-model in the TUI.
@@ -82,6 +87,52 @@ class ModelSpec:
         return " ".join(parts)
 
 
+@dataclass
+class ConcurrencyInstance:
+    """One whole model pinned to one GPU and one llama-server port."""
+    name: str
+    model: ModelSpec
+    gpu_index: int
+    port: int
+    n_cpu_moe: int | None = None
+    estimated_model_mb: int | None = None
+    gpu_vram_mb: int | None = None
+    host: str = "127.0.0.1"
+
+    @property
+    def unit_name(self) -> str:
+        return f"llamactl-server-gpu{self.gpu_index}.service"
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def resolved_n_cpu_moe(self, gpu_vram_mb: int | None = None,
+                           headroom_mb: int = 1024) -> int | None:
+        if self.n_cpu_moe is not None:
+            return self.n_cpu_moe
+        gpu_vram_mb = gpu_vram_mb or self.gpu_vram_mb
+        if (self.model.mtype == ModelType.MOE and self.estimated_model_mb
+                and gpu_vram_mb and self.estimated_model_mb > gpu_vram_mb - headroom_mb):
+            return suggest_n_cpu_moe(None, gpu_vram_mb)
+        return None
+
+
+def validate_concurrency_instances(instances: list[ConcurrencyInstance]) -> list[str]:
+    errors: list[str] = []
+    gpu_indexes = [instance.gpu_index for instance in instances]
+    ports = [instance.port for instance in instances]
+    if len(gpu_indexes) != len(set(gpu_indexes)):
+        errors.append("each concurrency instance must use a different GPU")
+    if len(ports) != len(set(ports)):
+        errors.append("each concurrency instance must use a different port")
+    if any(index < 0 for index in gpu_indexes):
+        errors.append("GPU indexes must be non-negative")
+    if any(not 1 <= port <= 65535 for port in ports):
+        errors.append("ports must be between 1 and 65535")
+    return errors
+
+
 # ----------------------------------------------------------------------------
 # Model-type heuristics: guess sensible flags from the filename + VRAM budget
 # ----------------------------------------------------------------------------
@@ -126,6 +177,13 @@ def apply_type_defaults(spec: ModelSpec, vram_mb: int | None = None) -> ModelSpe
     elif spec.mtype == ModelType.DENSE_LARGE:
         spec.no_mmap = True
         spec.health_timeout = 300
+    return spec
+
+
+def apply_concurrency_model_defaults(spec: ModelSpec) -> ModelSpec:
+    """Semantic defaults only; placement decides whether this instance offloads."""
+    if spec.mtype in (ModelType.MOE, ModelType.GEMMA):
+        spec.jinja = True
     return spec
 
 
@@ -206,17 +264,17 @@ def render_env_file(api_key: str, var: str = "LLAMA_SWAP_API_KEY") -> str:
 def render_llamaswap_unit(
     swap_bin: str,
     config_path: str,
-    env_file: str,
+    env_file: str | None,
     listen: str = "0.0.0.0:8080",
     user: str = "root",
 ) -> str:
+    environment = f"EnvironmentFile={env_file}\n" if env_file else ""
     return f"""[Unit]
 Description=llama-swap model proxy
 After=network.target
 
 [Service]
-EnvironmentFile={env_file}
-ExecStart={swap_bin} --config {config_path} --listen {listen}
+{environment}ExecStart={swap_bin} --config {config_path} --listen {listen}
 Restart=on-failure
 User={user}
 
@@ -225,27 +283,104 @@ WantedBy=multi-user.target
 """
 
 
-def render_cleanup_script(swap_url: str = "http://localhost:8080") -> str:
+def render_cleanup_script(swap_url: str = "http://localhost:8080",
+                          use_api_key: bool = True) -> str:
     """Idle-aware VRAM cleanup: only unload when GPU is idle (util < 5%)."""
+    auth = ('-H "Authorization: Bearer $LLAMA_SWAP_API_KEY" '
+            if use_api_key else "")
     return f"""#!/bin/bash
 # llamactl idle VRAM cleanup — only unloads when the GPU is genuinely idle,
 # so it never interrupts an in-flight request.
 UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1)
 if [ -z "$UTIL" ]; then exit 0; fi
 if [ "$UTIL" -lt 5 ]; then
-    curl -s -X POST {swap_url}/api/models/unload >/dev/null 2>&1
+    curl -s -X POST {auth}{swap_url}/api/models/unload >/dev/null 2>&1
 fi
 """
 
 
-def render_cleanup_service(script_path: str) -> str:
+def render_cleanup_service(script_path: str, env_file: str | None = None) -> str:
+    environment = f"EnvironmentFile={env_file}\n" if env_file else ""
     return f"""[Unit]
 Description=llamactl idle VRAM cleanup
 
 [Service]
 Type=oneshot
-ExecStart={script_path}
+{environment}ExecStart={script_path}
 """
+
+
+def render_concurrency_command(
+    instance: ConcurrencyInstance,
+    server_bin: str,
+    gpu_vram_mb: int | None = None,
+    api_key_env_var: str = "LLAMA_SWAP_API_KEY",
+    use_api_key: bool = True,
+) -> str:
+    """Render one independent single-GPU server; multi-card splitting is never used."""
+    model = replace(instance.model)
+    model.n_cpu_moe = instance.resolved_n_cpu_moe(gpu_vram_mb)
+    if model.mtype == ModelType.MOE:
+        model.no_mmap = model.n_cpu_moe is not None
+
+    parts = [
+        f"/usr/bin/env CUDA_VISIBLE_DEVICES={instance.gpu_index}",
+        server_bin,
+        f"-m {model.path}",
+        f"--alias {instance.name}",
+        f"--host {instance.host} --port {instance.port}",
+        f"-ngl {model.ngl} -c {model.ctx}",
+    ]
+    if model.n_cpu_moe is not None:
+        parts.append(f"--n-cpu-moe {model.n_cpu_moe}")
+    if model.no_mmap:
+        parts.append("--no-mmap")
+    if model.jinja:
+        parts.append("--jinja")
+    if model.flash_attn:
+        parts.append("-fa on")
+    if model.kv_quant:
+        parts.append("--cache-type-k q8_0 --cache-type-v q8_0")
+    if model.mtype == ModelType.GEMMA:
+        parts.append(" ".join(GOOGLE_GEMMA_SAMPLING))
+    if model.extra_flags:
+        parts.append(" ".join(model.extra_flags))
+    if use_api_key:
+        parts.append(f"--api-key ${{{api_key_env_var}}}")
+    return " ".join(parts)
+
+
+def render_concurrency_unit(
+    instance: ConcurrencyInstance,
+    server_bin: str,
+    env_file: str,
+    user: str = "root",
+    gpu_vram_mb: int | None = None,
+    use_api_key: bool = True,
+) -> str:
+    command = render_concurrency_command(
+        instance, server_bin, gpu_vram_mb, use_api_key=use_api_key,
+    )
+    environment = f"EnvironmentFile={env_file}\n" if use_api_key else ""
+    return f"""[Unit]
+Description=llamactl GPU {instance.gpu_index}: {instance.name}
+After=network.target
+
+# Optional router integration: route traffic to {instance.base_url}.
+[Service]
+{environment}ExecStart={command}
+Restart=on-failure
+User={user}
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+
+def pascal_quant_advisory(cuda_arch: str | None) -> str | None:
+    if cuda_arch and cuda_arch.startswith("6"):
+        return "Pascal GPU: prefer K-quants; IQ-quants are typically slower on this architecture"
+    return None
 
 
 def render_cleanup_timer(minutes: int = 15) -> str:
@@ -265,7 +400,7 @@ WantedBy=timers.target
 # llama.cpp build command (the flags that took us hours to get right)
 # ----------------------------------------------------------------------------
 def render_build_commands(
-    cuda_arch: str,
+    cuda_arch: str | list[str],
     nvcc_path: str = "/usr/local/cuda/bin/nvcc",
     src_dir: str = "/root/llama.cpp",
     gcc_compat: str | None = None,
@@ -275,9 +410,12 @@ def render_build_commands(
     OpenSSL is REQUIRED for -hf downloads over https (the 'HTTPS is not supported'
     failure). gcc_compat sets a host compiler if the system gcc is too new.
     """
+    if isinstance(cuda_arch, list):
+        cuda_arch = ";".join(dict.fromkeys(cuda_arch))
+    cmake_arch = f"'{cuda_arch}'" if ";" in cuda_arch else cuda_arch
     cmake = [
         f"cmake -B build -DGGML_CUDA=ON",
-        f"-DCMAKE_CUDA_ARCHITECTURES={cuda_arch}",
+        f"-DCMAKE_CUDA_ARCHITECTURES={cmake_arch}",
         f"-DCMAKE_CUDA_COMPILER={nvcc_path}",
         "-DLLAMA_OPENSSL=ON",
     ]

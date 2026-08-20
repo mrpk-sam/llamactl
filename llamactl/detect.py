@@ -47,7 +47,18 @@ def _run(cmd: list[str], timeout: int = 10) -> str | None:
 
 
 @dataclass
+class GPUDevice:
+    index: int
+    name: str | None = None
+    vram_mb: int | None = None
+    compute_cap: str | None = None
+    cuda_arch: str | None = None
+    driver_version: str | None = None
+
+
+@dataclass
 class GPUInfo:
+    """GPU inventory with first-card compatibility fields for swap mode."""
     present: bool = False
     name: str | None = None
     vram_mb: int | None = None
@@ -56,6 +67,16 @@ class GPUInfo:
     driver_version: str | None = None
     cuda_umd_version: str | None = None  # CUDA version the driver supports
     count: int = 0
+    devices: list[GPUDevice] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    @property
+    def primary(self) -> GPUDevice | None:
+        return self.devices[0] if self.devices else None
+
+    @property
+    def mixed_architectures(self) -> bool:
+        return len({gpu.cuda_arch for gpu in self.devices if gpu.cuda_arch}) > 1
 
 
 @dataclass
@@ -92,17 +113,32 @@ class Detected:
     def to_dict(self) -> dict:
         return asdict(self)
 
+    @property
+    def gpus(self) -> list[GPUDevice]:
+        return self.gpu.devices
+
+    @property
+    def primary_gpu(self) -> GPUDevice | None:
+        return self.gpu.primary
+
 
 # --- GPU ---------------------------------------------------------------------
+def _cuda_arch(compute_cap: str) -> str | None:
+    arch = COMPUTE_CAP_TO_ARCH.get(compute_cap)
+    if arch is None and re.match(r"^\d+\.\d+$", compute_cap):
+        arch = compute_cap.replace(".", "")
+    return arch
+
+
 def detect_gpu() -> GPUInfo:
     info = GPUInfo()
     if not shutil.which("nvidia-smi"):
         return info
 
-    # name, memory, driver in one query
+    # Keep every card separate. Concurrency mode must never use aggregate VRAM.
     q = _run([
         "nvidia-smi",
-        "--query-gpu=name,memory.total,driver_version,compute_cap",
+        "--query-gpu=index,name,memory.total,driver_version,compute_cap",
         "--format=csv,noheader,nounits",
     ])
     if not q:
@@ -114,20 +150,41 @@ def detect_gpu() -> GPUInfo:
 
     info.present = True
     info.count = len(lines)
-    # use first GPU for arch/vram decisions
-    parts = [p.strip() for p in lines[0].split(",")]
-    if len(parts) >= 4:
-        info.name = parts[0]
+    for fallback_index, line in enumerate(lines):
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 5:
+            continue
         try:
-            info.vram_mb = int(float(parts[1]))
+            index = int(parts[0])
         except ValueError:
-            pass
-        info.driver_version = parts[2]
-        info.compute_cap = parts[3]
-        info.cuda_arch = COMPUTE_CAP_TO_ARCH.get(parts[3])
-        # If compute_cap not in our table, derive: "8.9" -> "89"
-        if info.cuda_arch is None and re.match(r"^\d+\.\d+$", parts[3]):
-            info.cuda_arch = parts[3].replace(".", "")
+            index = fallback_index
+        try:
+            vram_mb = int(float(parts[2]))
+        except ValueError:
+            vram_mb = None
+        info.devices.append(GPUDevice(
+            index=index,
+            name=parts[1] or None,
+            vram_mb=vram_mb,
+            driver_version=parts[3] or None,
+            compute_cap=parts[4] or None,
+            cuda_arch=_cuda_arch(parts[4]),
+        ))
+
+    info.count = len(info.devices)
+    info.present = bool(info.devices)
+    primary = info.primary
+    if primary:
+        info.name = primary.name
+        info.vram_mb = primary.vram_mb
+        info.driver_version = primary.driver_version
+        info.compute_cap = primary.compute_cap
+        info.cuda_arch = primary.cuda_arch
+    if info.mixed_architectures:
+        arches = ", ".join(f"sm_{arch}" for arch in sorted(
+            {gpu.cuda_arch for gpu in info.devices if gpu.cuda_arch}
+        ))
+        info.warnings.append(f"mixed GPU architectures detected ({arches}); build for all")
 
     # CUDA version the driver supports (from nvidia-smi header)
     smi = _run(["nvidia-smi"])

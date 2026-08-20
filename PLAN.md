@@ -16,6 +16,9 @@ for a llama-swap + llama.cpp local inference stack. No ComfyUI/OpenWebUI/Pangoli
       model list w/ load/unload, status dashboard, tuner screen.
 - [x] Phase 5: script export — emit standalone setup.sh + config files for
       reproducing on a fresh box.
+- [x] Phase 6: dual-mode deployment — preserve single-GPU llama-swap mode and
+      add independent per-GPU llama-server concurrency units, pool management,
+      per-card detection/tuning, and standalone export.
 
 ## Design rules learned the hard way (encoded in config.py)
 - Always pin models to local -m paths, never bare `-hf repo` (repo drift).
@@ -28,3 +31,7 @@ for a llama-swap + llama.cpp local inference stack. No ComfyUI/OpenWebUI/Pangoli
 - apiKeys via ${env.VAR}; env file 600, NO quotes around value (systemd literal).
 - Health check must hit a keyless-200 path (/health), not / (302). [export/docs]
 - Idle VRAM cleanup timer: only unload when GPU util < 5%.
+- Concurrency means one process/model per visible GPU; never aggregate card VRAM
+  or split one model across cards.
+- Pascal requires CUDA 12.x and generally performs better with K-quants than
+  IQ-quants.

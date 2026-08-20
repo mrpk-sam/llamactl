@@ -7,8 +7,8 @@ distilled, repeatable form of a hand-built setup.
 
 It handles the parts that are fiddly to get right by hand:
 
-- Detects your GPU and picks the correct CUDA arch (`sm_89` for Ada, `86`
-  Ampere, `61` Pascal, …).
+- Detects every GPU, its VRAM and CUDA arch (`sm_89` for Ada, `86` Ampere,
+  `61` Pascal, …), while retaining first-card defaults for single-GPU setups.
 - Builds `llama.cpp` with the flags that actually matter: `-DGGML_CUDA=ON`,
   the right `-DCMAKE_CUDA_ARCHITECTURES`, pinned `nvcc`, and
   **`-DLLAMA_OPENSSL=ON`** (without it, `-hf` downloads over HTTPS fail).
@@ -66,16 +66,54 @@ llamactl` launches the TUI with an interactive terminal.
 
 ## Usage
 
+### Deployment modes
+
+`swap` is the default and preserves the original architecture: one
+`llama-swap` service loads one model at a time on the primary GPU.
+
+`concurrency` runs one independent `llama-server` process per GPU. Each process
+gets a whole model, a distinct port, and a single visible card through
+`CUDA_VISIBLE_DEVICES`. It does not split a model across cards. An optional
+nginx/HAProxy/Switchyard-style router can sit in front of the instance ports;
+llamactl intentionally does not install one.
+
+Example for two 11 GB GTX 1080 Ti cards:
+
+```bash
+llamactl dry-run --mode concurrency \
+  --instance '0:8081:helpdesk-a:/mnt/data/models/model-a-Q4_K_M.gguf' \
+  --instance '1:8082:helpdesk-b:/mnt/data/models/model-b-Q4_K_M.gguf'
+
+llamactl export --mode concurrency \
+  --cuda-arches 61 \
+  --instance '0:8081:helpdesk-a:/mnt/data/models/model-a-Q4_K_M.gguf' \
+  --instance '1:8082:helpdesk-b:/mnt/data/models/model-b-Q4_K_M.gguf' \
+  ./dual-gpu-bundle
+```
+
+`--cuda-arches` is mainly for generating a bundle on a GPU-less development
+machine; on the target box the detected architecture set is used automatically.
+
+Use the same model path/name in both assignments for replicated throughput, or
+different models per card. Ports and GPU indexes must be unique. Each generated
+unit is named `llamactl-server-gpu<N>.service`; `freegpu` stops the pool,
+`startpool` starts it again, and health/model checks iterate every authenticated
+instance.
+
+Pascal requires a CUDA 12.x toolkit. llamactl hard-fails when it detects a
+Pascal card with CUDA toolkit 13+, which no longer supports that architecture.
+Prefer K-quants on Pascal; IQ-quants generally run slower there.
+
 TUI (default) — four tabs:
 
-- **Dashboard** — detected hardware + live VRAM / model status.
-- **Setup** — review the install plan, **Dry-run** (touches nothing), then
-  **Install**.
+- **Dashboard** — every detected GPU with per-card VRAM/utilization and pool status.
+- **Setup** — choose swap/concurrency, assign model paths to GPU/port pairs,
+  review the **Dry-run**, then **Install**.
 - **Models** — live model list; `freegpu` / `clearvram` / health-check
   buttons; search Hugging Face by model name, choose a public standalone GGUF
   by quantization and size, then download locally and pin `-m`. Direct GGUF
   URLs also work. Config updates remain type-aware, dup-safe, and backed up.
-- **Tuner** — auto-tune `--n-cpu-moe` for a MoE model against live VRAM.
+- **Tuner** — auto-tune `--n-cpu-moe` against one selected GPU's VRAM.
 
 CLI:
 
@@ -84,6 +122,7 @@ llamactl detect            # print detected hardware as JSON
 llamactl dry-run           # print the full install plan, touch nothing
 llamactl export ./bundle   # write a standalone setup.sh + configs (see below)
 llamactl tui               # explicit TUI launch
+llamactl tui --mode concurrency
 ```
 
 ## First run — do this safely
@@ -110,6 +149,10 @@ reproduces the stack on a fresh box **with only bash** — no Python needed ther
 The exported script generates its **own** API key at runtime with
 `openssl rand -hex 32` into the env file, so **nothing secret is committed** and
 the bundle is safe to store in a private repo.
+
+In concurrency mode the bundle contains one pinned llama-server unit per GPU
+instead of `llama-swap.service`. API-key generation and dry-run behavior remain
+the same.
 
 ```bash
 DRYRUN=1 sudo bash bundle/setup.sh   # preview on the target
@@ -151,10 +194,10 @@ llamactl dry-run         # preview the install plan first
 
 ```
 llamactl/
-  detect.py     hardware / CUDA / build-env detection
-  config.py     model profiles + config.yaml / units / build-flag generation
+  detect.py     multi-GPU / CUDA / RAM / build-env detection
+  config.py     model profiles + swap/concurrency unit generation
   installer.py  idempotent, dry-run-capable install steps
-  manage.py     addmodel / freegpu / clearvram / modelcheck / MoE tuner
+  manage.py     model search + swap/pool management + per-GPU MoE tuner
   export.py     standalone setup.sh bundle generator
   app.py        Textual TUI
   cli.py        argparse front door
@@ -175,3 +218,6 @@ plan.
 Model-type auto-detection is heuristic (filename-based). Check the generated
 stanza for a new model and adjust flags/context in the config if needed —
 especially `--n-cpu-moe` for MoE models, which the Tuner can set empirically.
+When an estimated MoE model size exceeds its assigned card, concurrency mode
+applies offload to that instance only. Unknown sizes are left unchanged for
+review rather than treating total multi-GPU VRAM as one budget.

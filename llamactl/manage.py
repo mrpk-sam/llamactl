@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -67,6 +68,10 @@ class SwapClient:
         code, body = self._get("/v1/models")
         if code != 200:
             return []
+
+    def health(self) -> int:
+        code, _ = self._get("/health", timeout=2)
+        return code
         try:
             data = json.loads(body)
             return [m["id"] for m in data.get("data", [])]
@@ -91,13 +96,95 @@ class SwapClient:
         return code
 
 
+@dataclass
+class InstanceEndpoint:
+    name: str
+    gpu_index: int
+    port: int
+    unit_name: str
+    api_key: str = ""
+    host: str = "127.0.0.1"
+
+    @property
+    def client(self) -> SwapClient:
+        return SwapClient(f"http://{self.host}:{self.port}", self.api_key)
+
+
+@dataclass
+class ServerPool:
+    instances: list[InstanceEndpoint]
+
+    @classmethod
+    def from_specs(cls, specs: list[cfg.ConcurrencyInstance], api_key: str = ""):
+        return cls([
+            InstanceEndpoint(
+                name=spec.name, gpu_index=spec.gpu_index, port=spec.port,
+                unit_name=spec.unit_name, api_key=api_key, host=spec.host,
+            )
+            for spec in specs
+        ])
+
+    def _systemctl_all(self, action: str) -> bool:
+        ok = True
+        for instance in self.instances:
+            try:
+                result = subprocess.run(
+                    ["systemctl", action, instance.unit_name],
+                    capture_output=True, text=True, timeout=30, check=False,
+                )
+                ok = ok and result.returncode == 0
+            except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+                ok = False
+        return ok
+
+    def stop_all(self) -> bool:
+        return self._systemctl_all("stop")
+
+    def start_all(self) -> bool:
+        return self._systemctl_all("start")
+
+    def health(self) -> list[tuple[InstanceEndpoint, int]]:
+        return [(instance, instance.client.health()) for instance in self.instances]
+
+
 # ----------------------------------------------------------------------------
 # nvidia-smi helpers (used by freegpu/clearvram/tuner)
 # ----------------------------------------------------------------------------
-def gpu_mem_used_mb() -> int | None:
+@dataclass
+class GPUStat:
+    index: int
+    used_mb: int | None
+    total_mb: int | None
+    utilization: int | None
+
+
+def gpu_stats() -> list[GPUStat]:
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=index,memory.used,memory.total,utilization.gpu",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=10, check=False,
+        )
+        if out.returncode != 0:
+            return []
+        stats: list[GPUStat] = []
+        for line in out.stdout.splitlines():
+            parts = [part.strip() for part in line.split(",")]
+            if len(parts) != 4:
+                continue
+            values = [int(value) if value.isdigit() else None for value in parts]
+            if values[0] is not None:
+                stats.append(GPUStat(values[0], values[1], values[2], values[3]))
+        return stats
+    except Exception:
+        return []
+
+
+def gpu_mem_used_mb(gpu_index: int = 0) -> int | None:
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", f"--id={gpu_index}", "--query-gpu=memory.used",
+             "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10, check=False,
         )
         if out.returncode == 0:
@@ -107,10 +194,11 @@ def gpu_mem_used_mb() -> int | None:
     return None
 
 
-def gpu_mem_total_mb() -> int | None:
+def gpu_mem_total_mb(gpu_index: int = 0) -> int | None:
     try:
         out = subprocess.run(
-            ["nvidia-smi", "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", f"--id={gpu_index}", "--query-gpu=memory.total",
+             "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=10, check=False,
         )
         if out.returncode == 0:
@@ -123,40 +211,63 @@ def gpu_mem_total_mb() -> int | None:
 # ----------------------------------------------------------------------------
 # freegpu / clearvram
 # ----------------------------------------------------------------------------
-def freegpu(client: SwapClient) -> str:
+def _vram_status(client: SwapClient | ServerPool) -> str:
+    indexes = ([instance.gpu_index for instance in client.instances]
+               if isinstance(client, ServerPool) else [0])
+    values = []
+    for index in dict.fromkeys(indexes):
+        used, total = gpu_mem_used_mb(index), gpu_mem_total_mb(index)
+        values.append(f"gpu{index}={used}/{total} MiB" if used is not None else f"gpu{index}=unknown")
+    return " ".join(values)
+
+
+def startpool(pool: ServerPool) -> str:
+    ok = pool.start_all()
+    return f"started={'yes' if ok else 'FAILED'} instances={len(pool.instances)}"
+
+
+def freegpu(client: SwapClient | ServerPool) -> str:
     """Unload all llama-swap models. Returns a status line with VRAM after."""
-    ok = client.unload_all()
+    ok = client.stop_all() if isinstance(client, ServerPool) else client.unload_all()
     time.sleep(1)
-    used = gpu_mem_used_mb()
-    total = gpu_mem_total_mb()
-    vram = f"{used}/{total} MiB" if used is not None else "unknown"
-    return f"unloaded={'ok' if ok else 'FAILED'}  vram_used={vram}"
+    vram = _vram_status(client)
+    action = "stopped" if isinstance(client, ServerPool) else "unloaded"
+    return f"{action}={'ok' if ok else 'FAILED'}  vram_used={vram}"
 
 
-def clearvram(client: SwapClient, extra_unload_urls: list[str] | None = None) -> str:
+def clearvram(client: SwapClient | ServerPool,
+              extra_unload_urls: list[str] | None = None) -> str:
     """
     freegpu + optionally hit other services' unload endpoints (e.g. a TTS or
     image service). llamactl's scope is llama-swap, so extras are opt-in URLs.
     """
-    ok = client.unload_all()
+    ok = client.stop_all() if isinstance(client, ServerPool) else client.unload_all()
+    api_key = (client.instances[0].api_key if isinstance(client, ServerPool) and client.instances
+               else client.api_key if isinstance(client, SwapClient) else "")
     for url in (extra_unload_urls or []):
         try:
-            req = urllib.request.Request(url, method="POST")
+            headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+            req = urllib.request.Request(url, headers=headers, method="POST")
             urllib.request.urlopen(req, timeout=10)
         except Exception:
             pass
     time.sleep(2)
-    used = gpu_mem_used_mb()
-    total = gpu_mem_total_mb()
-    vram = f"{used}/{total} MiB" if used is not None else "unknown"
-    return f"cleared (llama-swap{'+extras' if extra_unload_urls else ''}), vram_used={vram}"
+    vram = _vram_status(client)
+    target = "instance pool" if isinstance(client, ServerPool) else "llama-swap"
+    return (f"cleared={ok} ({target}{'+extras' if extra_unload_urls else ''}), "
+            f"vram_used={vram}")
 
 
 # ----------------------------------------------------------------------------
 # modelcheck — health-ping every configured model
 # ----------------------------------------------------------------------------
-def modelcheck(client: SwapClient) -> list[tuple[str, int]]:
+def modelcheck(client: SwapClient | ServerPool) -> list[tuple[str, int]]:
     """Ping each model; return [(name, http_code)]. 200=healthy, else broken."""
+    if isinstance(client, ServerPool):
+        return [
+            (instance.name, instance.client.ping_model(instance.name))
+            for instance in client.instances
+        ]
     results = []
     for m in client.list_models():
         code = client.ping_model(m)
@@ -497,6 +608,7 @@ def tune_moe(
     jinja: bool = True,
     log=print,
     dry_run: bool = False,
+    gpu_index: int = 0,
 ) -> TuneResult | None:
     """
     Binary-ish search for the smallest --n-cpu-moe that fits with headroom.
@@ -508,23 +620,25 @@ def tune_moe(
     Real execution needs a GPU; dry_run prints the plan.
     """
     if vram_budget_mb is None:
-        vram_budget_mb = gpu_mem_total_mb() or 12282
+        vram_budget_mb = gpu_mem_total_mb(gpu_index) or 12282
     port = 9997
 
     def try_n(n: int) -> tuple[bool, int | None]:
         flags = [
-            server_bin, f"-m {model_path}",
-            f"--host 127.0.0.1 --port {port}",
-            f"-ngl 99 --n-cpu-moe {n} -c {ctx}",
-            "--no-mmap -fa on",
+            server_bin, "-m", model_path,
+            "--host", "127.0.0.1", "--port", str(port),
+            "-ngl", "99", "--n-cpu-moe", str(n), "-c", str(ctx),
+            "--no-mmap", "-fa", "on",
         ]
         if jinja:
             flags.append("--jinja")
-        cmd = " ".join(flags)
+        cmd = f"CUDA_VISIBLE_DEVICES={gpu_index} " + " ".join(flags)
         if dry_run:
             log(f"[DRY] try n={n}: {cmd}")
             return True, None
-        proc = subprocess.Popen(cmd, shell=True, stdout=subprocess.DEVNULL,
+        env = os.environ.copy()
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
+        proc = subprocess.Popen(flags, env=env, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL)
         try:
             # wait for load (poll /health up to 120s)
@@ -542,7 +656,7 @@ def tune_moe(
             if not loaded:
                 return False, None
             time.sleep(2)
-            used = gpu_mem_used_mb()
+            used = gpu_mem_used_mb(gpu_index)
             return True, used
         finally:
             proc.terminate()

@@ -18,6 +18,7 @@ the user can edit at the top.
 """
 from __future__ import annotations
 
+import shlex
 from pathlib import Path
 
 from . import config as cfg
@@ -121,12 +122,121 @@ echo "== done =="
 """
 
 
+def _render_concurrency_setup(plan: inst.InstallPlan) -> str:
+    arches = ";".join(plan.cuda_arches or [plan.cuda_arch])
+    units = " ".join(shlex.quote(instance.unit_name) for instance in plan.instances)
+    urls = " ".join(shlex.quote(instance.base_url) for instance in plan.instances)
+    use_api_key = "1" if plan.use_api_key else "0"
+    return f"""#!/usr/bin/env bash
+# llamactl exported concurrency setup: one whole model per GPU.
+# Optional router integration belongs in front of INSTANCE_URLS; none is installed here.
+set -euo pipefail
+
+CUDA_ARCHES={shlex.quote(arches)}
+NVCC={shlex.quote(plan.nvcc_path)}
+LLAMACPP_SRC={shlex.quote(plan.llamacpp_src)}
+ENV_FILE={shlex.quote(plan.env_file)}
+USE_API_KEY={use_api_key}
+UNITS=({units})
+INSTANCE_URLS=({urls})
+DRYRUN="${{DRYRUN:-0}}"
+
+run() {{ if [ "$DRYRUN" = "1" ]; then echo "[DRY] $*"; else echo "+ $*"; eval "$@"; fi; }}
+backup() {{ [ -f "$1" ] && cp -a "$1" "$1.bak-$(date +%Y%m%d-%H%M%S)" || true; }}
+
+NVCC_MAJOR=$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \\([0-9][0-9]*\\).*/\\1/p' | head -1 || true)
+if [[ ";$CUDA_ARCHES;" == *";61;"* ]] && [ "${{NVCC_MAJOR:-0}}" -ge 13 ]; then
+  echo "Pascal (sm_61) requires CUDA 12.x; point NVCC at a CUDA 12 toolkit" >&2
+  exit 1
+fi
+if [[ ";$CUDA_ARCHES;" == *";61;"* ]]; then
+  echo "Pascal advisory: prefer K-quants; IQ-quants are usually slower"
+fi
+
+run "apt-get update"
+run "apt-get install -y build-essential cmake git libssl-dev libcurl4-openssl-dev curl openssl"
+[ -d "$LLAMACPP_SRC" ] || run "git clone https://github.com/ggml-org/llama.cpp '$LLAMACPP_SRC'"
+run "cd '$LLAMACPP_SRC' && cmake -B build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES='$CUDA_ARCHES' -DCMAKE_CUDA_COMPILER='$NVCC' -DLLAMA_OPENSSL=ON"
+run "cd '$LLAMACPP_SRC' && cmake --build build --config Release -j\\$(nproc)"
+
+if [ "$USE_API_KEY" = "1" ] && [ ! -f "$ENV_FILE" ]; then
+  if [ "$DRYRUN" = "1" ]; then
+    echo "[DRY] generate API key in $ENV_FILE (600)"
+  else
+    install -d "$(dirname "$ENV_FILE")"
+    printf 'LLAMA_SWAP_API_KEY=sk-%s\n' "$(openssl rand -hex 32)" > "$ENV_FILE"
+    chmod 600 "$ENV_FILE"
+  fi
+fi
+
+for UNIT in "${{UNITS[@]}}"; do
+  backup "/etc/systemd/system/$UNIT"
+  if [ "$DRYRUN" = "1" ]; then
+    echo "[DRY] install $UNIT"
+  else
+    install -m 0644 "$(dirname "$0")/$UNIT" "/etc/systemd/system/$UNIT"
+  fi
+done
+
+run "systemctl daemon-reload"
+for UNIT in "${{UNITS[@]}}"; do run "systemctl enable --now '$UNIT'"; done
+
+if [ "$DRYRUN" = "1" ]; then
+  for URL in "${{INSTANCE_URLS[@]}}"; do echo "[DRY] verify $URL/health -> 200"; done
+else
+  AUTH=()
+  if [ "$USE_API_KEY" = "1" ]; then
+    KEY=$(sed -n 's/^LLAMA_SWAP_API_KEY=//p' "$ENV_FILE" | head -1)
+    AUTH=(-H "Authorization: Bearer $KEY")
+  fi
+  for URL in "${{INSTANCE_URLS[@]}}"; do
+    CODE=$(curl -s -o /dev/null -w '%{{http_code}}' "${{AUTH[@]}}" "$URL/health" || true)
+    [ "$CODE" = "200" ] || {{ echo "$URL health=$CODE (FAIL)"; exit 1; }}
+    echo "$URL health=200"
+  done
+fi
+echo "== done =="
+"""
+
+
+def _export_concurrency_bundle(plan: inst.InstallPlan, out: Path) -> list[str]:
+    written: list[str] = []
+
+    def w(name: str, content: str, mode: int | None = None):
+        path = out / name
+        path.write_text(content)
+        if mode:
+            path.chmod(mode)
+        written.append(str(path))
+
+    w("setup.sh", _render_concurrency_setup(plan), mode=0o755)
+    for instance in plan.instances:
+        w(instance.unit_name, cfg.render_concurrency_unit(
+            instance, plan.server_bin, plan.env_file, user=plan.user,
+            gpu_vram_mb=instance.gpu_vram_mb, use_api_key=plan.use_api_key,
+        ))
+    w("README.txt",
+      "llamactl concurrency bundle\n"
+      "============================\n\n"
+      "Runs one independent llama-server per GPU. No model splitting or router is included.\n"
+      "Dry-run: DRYRUN=1 sudo bash setup.sh\n"
+      "Install: sudo bash setup.sh\n")
+    return written
+
+
 def export_bundle(plan: inst.InstallPlan, out_dir: str) -> list[str]:
     """
     Write the full reproducible bundle to out_dir. Returns list of written paths.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
+    if plan.mode == cfg.DeploymentMode.CONCURRENCY:
+        errors = cfg.validate_concurrency_instances(plan.instances)
+        if not plan.instances:
+            errors.append("at least one concurrency instance is required")
+        if errors:
+            raise ValueError("; ".join(errors))
+        return _export_concurrency_bundle(plan, out)
     written: list[str] = []
 
     def w(name: str, content: str, mode: int | None = None):
@@ -160,10 +270,13 @@ def export_bundle(plan: inst.InstallPlan, out_dir: str) -> list[str]:
 
     # unit files
     w("llama-swap.service",
-      cfg.render_llamaswap_unit(plan.swap_bin, plan.config_path, plan.env_file,
+      cfg.render_llamaswap_unit(plan.swap_bin, plan.config_path,
+                                plan.env_file if plan.use_api_key else None,
                                 listen=plan.listen, user=plan.user))
-    w("cleanup.sh", cfg.render_cleanup_script(plan.swap_url), mode=0o755)
-    w("cleanup.service", cfg.render_cleanup_service(plan.cleanup_script))
+    w("cleanup.sh", cfg.render_cleanup_script(
+        plan.swap_url, use_api_key=plan.use_api_key), mode=0o755)
+    w("cleanup.service", cfg.render_cleanup_service(
+        plan.cleanup_script, plan.env_file if plan.use_api_key else None))
     w("cleanup.timer", cfg.render_cleanup_timer(plan.cleanup_minutes))
 
     # a short README for the bundle

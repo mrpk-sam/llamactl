@@ -38,6 +38,7 @@ class State:
         self.detected: detect_mod.Detected | None = None
         self.plan = inst.InstallPlan()
         self.client = manage.SwapClient()
+        self.pool = manage.ServerPool([])
         # try to load api key from env file if it exists
         self._load_key()
 
@@ -50,6 +51,14 @@ class State:
                         self.client.api_key = line.split("=", 1)[1].strip()
             except OSError:
                 pass
+        self.refresh_pool()
+
+    def refresh_pool(self):
+        self.pool = manage.ServerPool.from_specs(self.plan.instances, self.client.api_key)
+
+    @property
+    def manager(self) -> manage.SwapClient | manage.ServerPool:
+        return self.pool if self.plan.mode == cfg.DeploymentMode.CONCURRENCY else self.client
 
 
 STATE = State()
@@ -74,10 +83,16 @@ class Dashboard(Static):
             STATE.detected = detect_mod.detect_all()
         d = STATE.detected
         g = d.gpu
-        lines = [
-            "[b]Hardware[/b]",
-            f"  GPU: {g.name or 'none detected'}"
-            + (f"  ({g.vram_mb} MiB, sm_{g.cuda_arch})" if g.present else ""),
+        lines = ["[b]Hardware[/b]"]
+        if d.gpus:
+            for gpu in d.gpus:
+                lines.append(
+                    f"  GPU {gpu.index}: {gpu.name or '?'}  "
+                    f"({gpu.vram_mb or '?'} MiB, sm_{gpu.cuda_arch or '?'})"
+                )
+        else:
+            lines.append("  GPU: none detected")
+        lines += [
             f"  Driver: {g.driver_version or '-'}   CUDA(driver): {g.cuda_umd_version or '-'}",
             f"  nvcc: {d.cuda.nvcc_version or 'not found'}  @ {d.cuda.nvcc_path or '-'}",
             f"  CPU: {d.system.cpu_model or '-'}  ({d.system.cpu_cores} cores)",
@@ -85,20 +100,35 @@ class Dashboard(Static):
             f"  Build deps: gcc {d.build.gcc_version or '?'}, "
             f"cmake {'y' if d.build.cmake_present else 'n'}, "
             f"openssl-dev {'y' if d.build.openssl_dev else 'n/?'}",
-        ]
+        ] + [f"  WARNING: {warning}" for warning in g.warnings]
         self.query_one("#hw", Static).update("\n".join(lines))
 
     def refresh_gpu(self):
-        used = manage.gpu_mem_used_mb()
-        total = manage.gpu_mem_total_mb()
-        models = STATE.client.list_models()
-        vram = f"{used}/{total} MiB" if used is not None else "n/a (no nvidia-smi)"
-        lines = [
-            "[b]Live status[/b]",
-            f"  VRAM used: {vram}",
-            f"  llama-swap: {'reachable' if models else 'unreachable/empty'}"
-            f"  ({len(models)} models)",
-        ]
+        stats = manage.gpu_stats()
+        lines = ["[b]Live status[/b]"]
+        if stats:
+            for stat in stats:
+                lines.append(
+                    f"  GPU {stat.index}: {stat.used_mb}/{stat.total_mb} MiB, "
+                    f"util {stat.utilization}%"
+                )
+        else:
+            lines.append("  VRAM: n/a (no nvidia-smi)")
+        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
+            STATE.refresh_pool()
+            for instance, code in STATE.pool.health():
+                lines.append(
+                    f"  GPU {instance.gpu_index}: {instance.name} @ :{instance.port} "
+                    f"health={'OK' if code == 200 else code or 'down'}"
+                )
+            if not STATE.pool.instances:
+                lines.append("  concurrency pool: no instances assigned")
+        else:
+            models = STATE.client.list_models()
+            lines.append(
+                f"  llama-swap: {'reachable' if models else 'unreachable/empty'}"
+                f"  ({len(models)} models)"
+            )
         self.query_one("#gpu", Static).update("\n".join(lines))
 
     @on(Button.Pressed, "#refresh")
@@ -112,12 +142,76 @@ class Dashboard(Static):
 # ----------------------------------------------------------------------------
 class SetupScreen(Static):
     def compose(self) -> ComposeResult:
-        yield Label("Install / repair the llama-swap stack. Dry-run first — it "
-                    "touches nothing and prints the full plan.")
+        yield Label("Deployment mode (swap remains the default):")
+        yield Select(
+            [("Swap — one resident model", cfg.DeploymentMode.SWAP.value),
+             ("Concurrency — one server per GPU", cfg.DeploymentMode.CONCURRENCY.value)],
+            value=STATE.plan.mode.value, allow_blank=False, id="deploy-mode",
+        )
+        yield Label("Concurrency assignments (reassigning a GPU replaces its row):")
+        yield DataTable(id="instance-table")
+        with Horizontal():
+            yield Input(placeholder="GPU", id="i-gpu")
+            yield Input(placeholder="port (8081)", id="i-port")
+            yield Input(placeholder="model name", id="i-name")
+            yield Input(placeholder="/path/to/model.gguf", id="i-path")
+            yield Button("Assign", id="i-add")
+        yield Label("Dry-run touches nothing and prints the full plan.")
         with Horizontal(id="setup-btns"):
             yield Button("Dry-run", id="dry", variant="primary")
             yield Button("INSTALL (live)", id="live", variant="error")
         yield Log(id="setup-log", highlight=True)
+
+    def on_mount(self):
+        table = self.query_one("#instance-table", DataTable)
+        table.add_columns("GPU", "model", "port", "path")
+        self._refresh_instances()
+
+    def _refresh_instances(self):
+        table = self.query_one("#instance-table", DataTable)
+        table.clear()
+        for instance in sorted(STATE.plan.instances, key=lambda item: item.gpu_index):
+            table.add_row(str(instance.gpu_index), instance.name, str(instance.port),
+                          instance.model.path)
+
+    @on(Select.Changed, "#deploy-mode")
+    def _mode_changed(self, event: Select.Changed):
+        if event.value is not Select.NULL:
+            STATE.plan.mode = cfg.DeploymentMode(str(event.value))
+            STATE.refresh_pool()
+
+    @on(Button.Pressed, "#i-add")
+    def _assign_instance(self):
+        gpu_text = self.query_one("#i-gpu", Input).value.strip()
+        path = self.query_one("#i-path", Input).value.strip()
+        if not gpu_text.isdigit() or not path:
+            self.query_one("#setup-log", Log).write_line("assignment needs a GPU index and model path")
+            return
+        gpu_index = int(gpu_text)
+        port_text = self.query_one("#i-port", Input).value.strip()
+        port = int(port_text) if port_text.isdigit() else 8081 + gpu_index
+        name = self.query_one("#i-name", Input).value.strip() or manage.derive_model_name(Path(path).name)
+        model = cfg.ModelSpec(name=name, path=path, mtype=cfg.guess_model_type(path))
+        cfg.apply_concurrency_model_defaults(model)
+        try:
+            estimated = (Path(path).stat().st_size + 1024 * 1024 - 1) // (1024 * 1024)
+        except OSError:
+            estimated = None
+        gpu_vram = None
+        if STATE.detected:
+            gpu_vram = next((gpu.vram_mb for gpu in STATE.detected.gpus
+                             if gpu.index == gpu_index), None)
+        instance = cfg.ConcurrencyInstance(
+            name=name, model=model, gpu_index=gpu_index, port=port,
+            estimated_model_mb=estimated, gpu_vram_mb=gpu_vram,
+        )
+        STATE.plan.instances = [item for item in STATE.plan.instances
+                                if item.gpu_index != gpu_index]
+        STATE.plan.instances.append(instance)
+        STATE.plan.mode = cfg.DeploymentMode.CONCURRENCY
+        self.query_one("#deploy-mode", Select).value = cfg.DeploymentMode.CONCURRENCY.value
+        STATE.refresh_pool()
+        self._refresh_instances()
 
     @on(Button.Pressed, "#dry")
     def _dry(self):
@@ -140,9 +234,9 @@ class SetupScreen(Static):
             STATE.plan.cuda_arch = STATE.detected.gpu.cuda_arch
         if STATE.detected.cuda.nvcc_path:
             STATE.plan.nvcc_path = STATE.detected.cuda.nvcc_path
-        emit(f"{'DRY-RUN' if dry_run else 'LIVE INSTALL'} — arch sm_{STATE.plan.cuda_arch}")
+        emit(f"{'DRY-RUN' if dry_run else 'LIVE INSTALL'} — {STATE.plan.mode.value} mode")
         results = inst.run_install(STATE.plan, det=STATE.detected,
-                                   dry_run=dry_run, log=emit, stop_on_error=True)
+                                   dry_run=dry_run, log=emit, stop_on_error=not dry_run)
         emit("\n===== SUMMARY =====")
         for r in results:
             status = "SKIP" if r.skipped else ("OK" if r.ok else "FAIL")
@@ -159,6 +253,7 @@ class ModelsScreen(Static):
         with Horizontal():
             yield Button("Refresh", id="m-refresh", variant="primary")
             yield Button("Health-check all", id="m-check")
+            yield Button("startpool", id="m-start")
             yield Button("freegpu", id="m-free", variant="warning")
             yield Button("clearvram", id="m-clear", variant="warning")
         yield Label("Search Hugging Face for a model, then choose a GGUF file to download:")
@@ -176,8 +271,14 @@ class ModelsScreen(Static):
     def refresh_models(self):
         t = self.query_one("#model-table", DataTable)
         t.clear()
-        for m in STATE.client.list_models():
-            t.add_row(m, "?")
+        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
+            STATE.refresh_pool()
+            for instance, code in STATE.pool.health():
+                t.add_row(f"gpu{instance.gpu_index}: {instance.name} :{instance.port}",
+                          "OK" if code == 200 else str(code or "down"))
+        else:
+            for m in STATE.client.list_models():
+                t.add_row(m, "?")
 
     @on(Button.Pressed, "#m-refresh")
     def _r(self):
@@ -185,11 +286,19 @@ class ModelsScreen(Static):
 
     @on(Button.Pressed, "#m-free")
     def _free(self):
-        self.query_one("#m-log", Log).write_line(manage.freegpu(STATE.client))
+        self.query_one("#m-log", Log).write_line(manage.freegpu(STATE.manager))
+
+    @on(Button.Pressed, "#m-start")
+    def _start(self):
+        log = self.query_one("#m-log", Log)
+        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
+            log.write_line(manage.startpool(STATE.pool))
+        else:
+            log.write_line("startpool is only used in concurrency mode")
 
     @on(Button.Pressed, "#m-clear")
     def _clear(self):
-        self.query_one("#m-log", Log).write_line(manage.clearvram(STATE.client))
+        self.query_one("#m-log", Log).write_line(manage.clearvram(STATE.manager))
 
     @on(Button.Pressed, "#m-check")
     def _check(self):
@@ -199,7 +308,7 @@ class ModelsScreen(Static):
     def _do_check(self):
         log = self.query_one("#m-log", Log)
         self.app.call_from_thread(log.write_line, "health-checking all models…")
-        for name, code in manage.modelcheck(STATE.client):
+        for name, code in manage.modelcheck(STATE.manager):
             mark = "OK" if code == 200 else f"FAIL({code})"
             self.app.call_from_thread(log.write_line, f"  {name}: {mark}")
 
@@ -270,6 +379,9 @@ class ModelsScreen(Static):
             emit("download failed"); return
         if not manage.verify_gguf_header(path):
             emit("WARNING: file does not start with GGUF magic — may be corrupt")
+        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
+            emit(f"downloaded -> {path}; assign it to a GPU in Setup")
+            return
         mtype = cfg.guess_model_type(filename)
         vram = STATE.detected.gpu.vram_mb if STATE.detected and STATE.detected.gpu.present else None
         spec = cfg.ModelSpec(name=name, path=path, mtype=mtype)
@@ -291,6 +403,7 @@ class TunerScreen(Static):
         with Horizontal():
             yield Input(placeholder="/mnt/data/models/…gguf", id="t-path")
             yield Input(placeholder="ctx (16384)", id="t-ctx")
+            yield Input(placeholder="GPU (0)", id="t-gpu")
             yield Button("Tune", id="t-run", variant="primary")
         yield Log(id="t-log", highlight=True)
 
@@ -298,16 +411,19 @@ class TunerScreen(Static):
     def _run(self):
         path = self.query_one("#t-path", Input).value.strip()
         ctx = self.query_one("#t-ctx", Input).value.strip()
+        gpu = self.query_one("#t-gpu", Input).value.strip()
         if path:
-            self._do_tune(path, int(ctx) if ctx.isdigit() else 16384)
+            self._do_tune(path, int(ctx) if ctx.isdigit() else 16384,
+                          int(gpu) if gpu.isdigit() else 0)
 
     @work(thread=True)
-    def _do_tune(self, path: str, ctx: int):
+    def _do_tune(self, path: str, ctx: int, gpu_index: int):
         log = self.query_one("#t-log", Log)
         def emit(msg): self.app.call_from_thread(log.write_line, msg)
-        vram = manage.gpu_mem_total_mb()
+        vram = manage.gpu_mem_total_mb(gpu_index)
         res = manage.tune_moe(path, STATE.plan.server_bin, ctx=ctx,
-                              vram_budget_mb=vram, log=emit, dry_run=False)
+                              vram_budget_mb=vram, log=emit, dry_run=False,
+                              gpu_index=gpu_index)
         if res:
             emit(f"\nBEST: --n-cpu-moe {res.n_cpu_moe}  "
                  f"(vram_used={res.vram_used_mb}MiB)  {res.note}")
@@ -353,7 +469,7 @@ class LlamactlApp(App):
             pass
 
 
-async def screenshot_all(out_dir: str) -> list[str]:
+async def screenshot_all(out_dir: str, mode: str = "swap") -> list[str]:
     """
     Render each tab to an SVG without needing a live terminal. Used by
     `llamactl screenshot`. Populates real detected hardware first.
@@ -362,6 +478,7 @@ async def screenshot_all(out_dir: str) -> list[str]:
     Path(out_dir).mkdir(parents=True, exist_ok=True)
     if STATE.detected is None:
         STATE.detected = detect_mod.detect_all()
+    STATE.plan.mode = cfg.DeploymentMode(mode)
     written: list[str] = []
     app = LlamactlApp()
     async with app.run_test(size=(110, 34)) as pilot:
@@ -377,7 +494,8 @@ async def screenshot_all(out_dir: str) -> list[str]:
     return written
 
 
-def main():
+def main(mode: str = "swap"):
+    STATE.plan.mode = cfg.DeploymentMode(mode)
     LlamactlApp().run()
 
 
