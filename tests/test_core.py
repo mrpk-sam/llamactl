@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from ruamel.yaml import YAML
 
-from llamactl import cli, config, detect, export, gguf, installer, manage, ops, progress, state, swapconfig
+from llamactl import chat, cli, config, detect, export, gguf, installer, manage, ops, progress, state, swapconfig
 
 LIVE_CONFIG = """\
 # my notes
@@ -490,6 +490,56 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.3)
                 self.assertEqual(change.call_args.args[1:], ("chat", 32768))
 
+    async def chat_app(self, pilot, server):
+        patcher = patch.object(self.app.ops, "client_for", lambda plan: server.client)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        await pilot.press("4")
+        await pilot.pause(0.3)
+
+    async def test_chat_shows_answers_and_speed_and_remembers(self):
+        server = ChatServer(self, body=sse(piece("Hello"), piece(" Khalil", timings=TIMINGS)))
+        async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            await self.chat_app(pilot, server)
+            self.assertFalse(pilot.app.query_one("#log").display)
+            for text in ("hi 1", "q 2"):                                # digits and q are typed, not shortcuts
+                await pilot.press(*("space" if c == " " else c for c in text), "enter")
+                await pilot.pause(0.5)
+            self.assertEqual([m["content"] for m in server.requests[1][1]["messages"]], ["hi 1", "Hello Khalil", "q 2"])
+            self.assertEqual(server.requests[1][1]["model"], "chat")
+            self.assertIn("Hello Khalil", str(pilot.app.query(".answer").last().render()))
+            self.assertIn("24.3 t/s", str(pilot.app.query(".speed").last().render()))
+            await pilot.press("ctrl+n")
+            await pilot.pause(0.2)
+            self.assertEqual(len(pilot.app.query(".answer")), 0)
+            await pilot.press("escape", "1")
+            self.assertEqual(pilot.app.query_one("TabbedContent").active, "overview")
+
+    async def test_a_failed_question_can_be_sent_again(self):
+        server = ChatServer(self, 502, b'{"error": "it broke"}')
+        async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            await self.chat_app(pilot, server)
+            await pilot.press("h", "i", "enter")
+            await pilot.pause(0.5)
+            self.assertIn("it broke", str(pilot.app.query(".speed").last().render()))
+            self.assertEqual(pilot.app.query_one("#say").value, "hi")
+            self.assertEqual(pilot.app.query_one("Chat").messages, [])
+
+    async def test_the_key_is_shown_on_request_and_not_logged(self):
+        with patch.object(self.app.inst, "api_key", return_value="sk-abc123"):
+            async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+                await pilot.pause(0.3)
+                await pilot.press("k")
+                await pilot.pause(0.2)
+                self.assertIn("sk-abc123", str(pilot.app.screen.query_one("#access").render()))
+                await pilot.press("c")
+                self.assertEqual(pilot.app.clipboard, "sk-abc123")
+                await pilot.press("escape")
+                await pilot.pause(0.2)
+                self.assertNotIn("sk-abc123", "".join(line.text for line in pilot.app.query_one("#log").lines))
+
     async def test_shows_download_progress_and_takes_it_away(self):
         shown, go_on = threading.Event(), threading.Event()
         async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
@@ -516,6 +566,70 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
             await pilot.press("q")
             self.assertTrue(pilot.app.is_running)
             release.set()
+
+
+def sse(*events):
+    return "".join(f"data: {json.dumps(e)}\n\n" for e in events).encode() + b"data: [DONE]\n\n"
+
+
+def piece(text, kind="content", **extra):
+    return {"choices": [{"delta": {kind: text}}], **extra}
+
+
+class ChatServer:
+    """Answers /v1/chat/completions with the given bytes, then waits for `hold`."""
+    def __init__(self, test, status=200, body=b"", hold=None):
+        self.requests, outer = [], self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                outer.requests.append((self.headers.get("Authorization"),
+                                       json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(status)
+                self.end_headers()
+                self.wfile.write(body)
+                self.wfile.flush()
+                if hold:
+                    hold.wait(10)
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        test.addCleanup(server.server_close)
+        test.addCleanup(server.shutdown)
+        self.client = manage.SwapClient(f"http://127.0.0.1:{server.server_port}", "secret")
+
+
+TIMINGS = {"cache_n": 10, "prompt_n": 20, "prompt_per_second": 300.0, "predicted_n": 70, "predicted_per_second": 24.31}
+
+
+class ChatTests(unittest.TestCase):
+    def test_streams_the_answer_and_the_servers_own_numbers(self):
+        server = ChatServer(self, body=sse(piece("hm", "reasoning_content"), piece("Hel"), piece("lo", timings=TIMINGS)))
+        stream = chat.ChatStream(server.client, "m", [{"role": "user", "content": "hi"}])
+        self.assertEqual(list(stream), [("thinking", "hm"), ("answer", "Hel"), ("answer", "lo")])
+        self.assertEqual(server.requests[0][0], "Bearer secret")
+        self.assertEqual((stream.stats.tokens, stream.stats.rate, stream.stats.context), (70, 24.31, 100))
+        line = stream.stats.line("1000")
+        for text in ("24.3 t/s", "70 tokens", "prompt 300 t/s", "context 10%"):
+            self.assertIn(text, line)
+
+    def test_says_what_went_wrong(self):
+        for status, body, text in ((502, b'{"error": {"message": "model failed to load"}}', "model failed to load"),
+                                   (401, b"no", "API key"), (200, b'data: {"error": {"message": "too long"}}\n\n', "too long"),
+                                   (200, b"data: " + json.dumps(piece("Hal")).encode() + b"\n\n", "middle of the answer")):
+            with self.assertRaisesRegex(chat.ChatError, text):
+                list(chat.ChatStream(ChatServer(self, status, body).client, "m", []))
+        with self.assertRaisesRegex(chat.ChatError, "lost the connection"):
+            list(chat.ChatStream(manage.SwapClient("http://127.0.0.1:9"), "m", []))
+
+    def test_can_be_stopped_while_the_server_is_silent(self):
+        hold = threading.Event()
+        self.addCleanup(hold.set)
+        stream = chat.ChatStream(ChatServer(self, body=sse(piece("a"))[:-14], hold=hold).client, "m", [])
+        threading.Timer(0.5, stream.cancel).start()
+        self.assertEqual(list(stream), [("answer", "a")])
 
 
 class ContextTests(Sandbox):

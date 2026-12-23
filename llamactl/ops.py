@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import socket
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -26,6 +27,19 @@ def client_for(plan: installer.InstallPlan) -> manage.SwapClient | manage.Server
     if plan.mode == cfg.DeploymentMode.CONCURRENCY:
         return manage.ServerPool.from_specs(plan.instances, key)
     return manage.SwapClient(plan.swap_url, key)
+
+
+def network_address(plan: installer.InstallPlan) -> str:
+    """The address other machines use, or this machine's own if llama-swap only listens here."""
+    host = (plan.listen or "").rsplit(":", 1)[0].strip("[]")
+    if host in ("", "0.0.0.0", "::", "*"):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                sock.connect(("192.0.2.1", 9))      # sends nothing; only picks the network card
+                host = sock.getsockname()[0]
+        except OSError:
+            host = "127.0.0.1"
+    return f"http://{host}:{plan.port}"
 
 
 def loaded_models(plan: installer.InstallPlan) -> list[str]:

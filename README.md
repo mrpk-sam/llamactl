@@ -78,9 +78,13 @@ Commands that change something have `--dry-run`, and ask for confirmation unless
 for the current tab are listed at the bottom.
 
 - **1 Overview**: GPU and RAM use, what is loaded, and any problem worth knowing about.
+  `k` shows the address and the API key for other programs.
 - **2 Models**: `Enter` loads a model, `a` adds one, `e` changes its context length, `t` tunes, `d` removes, `c` checks
   them all, `u` unloads the GPUs.
 - **3 Setup**: `p` shows the plan, `i` installs, `z` undoes the last change.
+- **4 Chat**: talk to a model. Under each answer: tokens per second, how fast it read the
+  prompt, the wait for the first word, and how full the context is. `Esc` stops an answer,
+  or leaves the message box so that the number keys work again; `Ctrl+N` starts over.
 
 Downloads show a progress bar with the speed and the time left. Everything else is reported
 in the activity log; `l` enlarges it. For the first install over an

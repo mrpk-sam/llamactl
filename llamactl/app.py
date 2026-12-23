@@ -1,5 +1,5 @@
 """
-The terminal interface: Overview, Models and Setup, with one activity log below.
+The terminal interface: Overview, Models, Setup and Chat, with one activity log below.
 
 It calls the same functions as the command line. Anything slow runs in a worker
 thread, one job at a time, and reports in the activity log.
@@ -24,6 +24,7 @@ from textual.widgets import (
 )
 
 from . import __version__
+from . import chat as chat_mod
 from . import config as cfg
 from . import detect as detect_mod
 from . import installer as inst
@@ -93,6 +94,44 @@ class Confirm(ModalScreen[bool]):
     @on(Button.Pressed)
     def _answer(self, event: Button.Pressed):
         self.dismiss(event.button.id == "yes")
+
+
+class Access(ModalScreen[None]):
+    """The address and the API key. Only ever on screen: never in the activity log."""
+    BINDINGS = [Binding("escape,k,q", "dismiss(None)", "Close"), Binding("c", "copy", "Copy the key")]
+
+    def __init__(self, key: str):
+        super().__init__()
+        self.key = key
+
+    def compose(self) -> ComposeResult:
+        address = ops.network_address(STATE.plan)
+        local = address.startswith("http://127.")
+        with Vertical(classes="dialog"):
+            yield Label("Connect to this machine", classes="title")
+            yield Static(Text.assemble(("Address  ", DIM), f"{address}/v1", ("\nWeb page ", DIM), f"{address}/ui/",
+                                       ("\nAPI key  ", DIM), (self.key or (f"not found in {STATE.plan.env_file}" if STATE.plan.use_api_key
+                                                     else "none needed"), "bold")), id="access")
+            yield Static(Text(("Only programs on this machine can use it. " if local else "")
+                              + ("The web page takes any username, with the key as the password." if self.key else ""), DIM))
+            with Horizontal(classes="buttons"):
+                if self.key:
+                    yield Button("Copy the key (c)", id="copy")
+                yield Button("Close", id="close", variant="primary")
+
+    def on_mount(self):
+        self.query_one("#close").focus()
+
+    @on(Button.Pressed, "#copy")
+    def action_copy(self):
+        if self.key:
+            self.app.copy_to_clipboard(self.key)
+            self.notify("Sent to your clipboard. If pasting doesn't work, your terminal doesn't allow it: "
+                        "select the key with the mouse, holding Shift.")
+
+    @on(Button.Pressed, "#close")
+    def _close(self):
+        self.dismiss(None)
 
 
 class AddModel(ModalScreen[dict | None]):
@@ -231,6 +270,8 @@ class EditModel(ModalScreen[int | None]):
 # Overview
 # ----------------------------------------------------------------------------
 class Overview(VerticalScroll):
+    BINDINGS = [Binding("k", "app.access", "Address and API key")]
+
     def compose(self) -> ComposeResult:
         yield Static(id="gpus", classes="card")
         yield Static(id="service", classes="card")
@@ -349,6 +390,151 @@ class Setup(VerticalScroll):
 
 
 # ----------------------------------------------------------------------------
+# Chat
+# ----------------------------------------------------------------------------
+class Chat(Vertical):
+    """Talk to a model and see how fast it is."""
+    BINDINGS = [Binding("escape", "stop", "Stop / leave"), Binding("ctrl+n", "new", "New chat")]
+    # These need the GPU for themselves.
+    CONFLICTS = ("tuning", "installing", "unloading", "undoing", "checking models")
+
+    def __init__(self):
+        super().__init__()
+        self.messages: list[dict] = []
+        self.stream: chat_mod.ChatStream | None = None
+        self.names: list[str] = []
+
+    def compose(self) -> ComposeResult:
+        yield Select([], prompt="No models yet: add one on the Models tab", id="chat-model")
+        with VerticalScroll(id="talk", can_focus=False):
+            yield Static(Text("Ask something. The speed is shown under each answer.", DIM), id="intro")
+        yield Input(placeholder="Message, Enter to send", id="say")
+
+    def on_mount(self):
+        self.set_interval(0.5, self._waiting)
+
+    def on_unmount(self):
+        if self.stream:
+            self.stream.cancel()
+
+    def show(self, rows: list[ops.ModelRow], states: dict[str, str]):
+        names = [row.name for row in rows if row.server]
+        if names == self.names:
+            return
+        self.names = names
+        select = self.query_one("#chat-model", Select)
+        chosen = select.value
+        select.set_options([(name, name) for name in names])
+        if names:
+            loaded = next((n for n in names if states.get(n) == "ready"), names[0])
+            select.value = chosen if chosen in names else loaded
+
+    @property
+    def model(self) -> str | None:
+        value = self.query_one("#chat-model", Select).value
+        return value if value in self.names else None
+
+    @on(Input.Submitted, "#say")
+    def _send(self, event: Input.Submitted):
+        text, model, app = event.value.strip(), self.model, self.app
+        if not text:
+            return
+        if not model:
+            self.notify("Add a model first: Esc, then 2, then a.", severity="warning")
+        elif self.stream:
+            self.notify("Still answering. Esc stops it.", severity="warning")
+        elif app.job and app.job.startswith(self.CONFLICTS):
+            self.notify(f"Busy: {app.job}. Try again when it has finished.", severity="warning")
+        else:
+            others = [n for n in ops.loaded_models(STATE.plan) if n != model] if not STATE.concurrency else []
+            if others:
+                app.push_screen(Confirm(f"Load {model}? This may unload {', '.join(others)}.", "Load"),
+                                lambda yes: self._ask(model, text) if yes else None)
+            else:
+                self._ask(model, text)
+
+    def _ask(self, model: str, text: str):
+        client = ops.client_for(STATE.plan)
+        if isinstance(client, manage.ServerPool):
+            client = next(i.client for i in client.instances if i.name == model)
+        self.query_one("#say", Input).value = ""
+        self.query_one("#intro").display = False
+        self.messages.append({"role": "user", "content": text})
+        self.stream = stream = chat_mod.ChatStream(client, model, list(self.messages))
+        self.began = time.monotonic()
+        self.answer, self.speed = Static(classes="answer"), Static(classes="speed")
+        talk = self.query_one("#talk")
+        talk.mount(Static(Text(text), classes="question"), self.answer, self.speed)
+        talk.scroll_end(animate=False)
+        self._waiting()
+        self._receive(stream, next((r.ctx for r in self.app.rows if r.name == model), ""), self.answer, self.speed)
+
+    def _waiting(self):
+        if self.stream and self.stream.stats.first is None:
+            state = self.app.states.get(self.stream.model)
+            doing = "reading your message" if state == "ready" else f"loading {self.stream.model}"
+            self.speed.update(Text(f"{doing}… {time.monotonic() - self.began:.0f} s", WARN))
+
+    @work(thread=True, group="chat", exit_on_error=False)
+    def _receive(self, stream: chat_mod.ChatStream, ctx: str, answer: Static, speed: Static):
+        parts, shown, problem = {"thinking": "", "answer": ""}, 0.0, ""
+
+        def show(final: bool = False):
+            if self.app.is_running:
+                self.app.call_from_thread(self._show_answer, stream, ctx, answer, speed, dict(parts), final, problem)
+        try:
+            for kind, text in stream:
+                parts[kind] += text
+                if time.monotonic() - shown > 0.1:
+                    shown = time.monotonic()
+                    show()
+        except chat_mod.ChatError as error:
+            problem = str(error)
+            if problem.startswith("HTTP 5") and not STATE.concurrency:
+                problem += f". Its log: sudo journalctl -u {STATE.plan.swap_unit} -n 40"
+        show(final=True)
+
+    def _show_answer(self, stream, ctx, answer: Static, speed: Static, parts: dict, final: bool, problem: str):
+        if answer.is_attached:
+            talk = self.query_one("#talk")
+            follow = talk.scroll_y >= talk.max_scroll_y - 2
+            thinking = parts["thinking"].strip()
+            answer.update(Text.assemble((thinking + ("\n\n" if parts["answer"] else ""), f"italic {DIM}") if thinking else "",
+                                        parts["answer"].lstrip()))
+            line = Text(stream.stats.line(ctx), DIM if final else GOOD) if stream.stats.first is not None else Text()
+            if final and stream.cancelled:
+                line += Text("  stopped", WARN)
+            if problem:
+                line += Text(("  " if line else "") + problem, BAD)
+            speed.update(line)
+            if follow:
+                talk.scroll_end(animate=False)
+        if final and stream is self.stream:
+            self.stream = None
+            if parts["answer"].strip():
+                self.messages.append({"role": "assistant", "content": parts["answer"]})
+            elif self.messages:
+                question = self.messages.pop()["content"]       # nothing came back: let it be sent again
+                box = self.query_one("#say", Input)
+                box.value = box.value or question
+
+    def action_stop(self):
+        if self.stream:
+            self.stream.cancel()
+        else:
+            self.screen.query_one("Tabs").focus()
+
+    def action_new(self):
+        if self.stream:
+            self.stream.cancel()
+            self.stream = None
+        self.messages = []
+        self.query("#talk .question, #talk .answer, #talk .speed").remove()
+        self.query_one("#intro").display = True
+        self.query_one("#say", Input).focus()
+
+
+# ----------------------------------------------------------------------------
 # App
 # ----------------------------------------------------------------------------
 class LlamactlApp(App):
@@ -365,6 +551,10 @@ class LlamactlApp(App):
     #progress.on { display: block; }
     #log { height: 7; border-top: solid $panel; background: $surface; padding: 0 1; border-title-color: $primary; }
     #log.big { height: 65%; }
+    #log.hidden { display: none; }
+    Chat, #talk { height: 1fr; }
+    #talk { padding: 0 1; }
+    .question { color: $primary; margin-top: 1; }
     #mode { margin-top: 1; }
     #instances { height: auto; }
     #instances Horizontal { height: auto; }
@@ -391,6 +581,7 @@ class LlamactlApp(App):
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('models-tab')", "Models", show=False),
         Binding("3", "tab('setup')", "Setup", show=False),
+        Binding("4", "tab('chat')", "Chat", show=False),
         Binding("l", "big_log", "Log"), Binding("r", "refresh", "Refresh", show=False), Binding("q", "quit", "Quit"),
     ]
     ENABLE_COMMAND_PALETTE = False
@@ -398,8 +589,9 @@ class LlamactlApp(App):
     def __init__(self):
         super().__init__()
         self.job: str | None = None
-        self.percent = ""
+        self.percent = self.address = ""
         self.rows: list[ops.ModelRow] = []
+        self.states: dict[str, str] = {}
 
     def compose(self) -> ComposeResult:
         yield Static(id="bar")
@@ -410,6 +602,8 @@ class LlamactlApp(App):
                 yield Models()
             with TabPane("3 Setup", id="setup"):
                 yield Setup()
+            with TabPane("4 Chat", id="chat"):
+                yield Chat()
         yield Static(id="progress")
         yield RichLog(id="log", wrap=True, min_width=20, max_lines=5000)
         yield Footer()
@@ -544,7 +738,7 @@ class LlamactlApp(App):
                      + Text(f"  {gigabytes(used)} / {gigabytes(memory.ram_total_mb)} GB"))
         self.query_one("#gpus", Static).update(Text("\n").join(lines))
 
-        self.rows = rows
+        self.rows, self.states = rows, states
         active = [(name, status) for name, status in states.items() if status]
         text = Text.assemble(("Loaded      ", DIM))
         if active:
@@ -555,12 +749,14 @@ class LlamactlApp(App):
             text += Text("nothing; models load when they are asked for" if not STATE.concurrency else "nothing")
         text += Text.assemble(("\nConfigured  ", DIM), f"{len(rows)} models")
         if not STATE.concurrency:
-            text += Text.assemble(("\nAddress     ", DIM), f"{STATE.plan.swap_url}/v1")
+            text += Text.assemble(("\nAddress     ", DIM), f"{self.address}/v1")
         self.query_one("#service", Static).update(text)
         self.query_one(Models).show(rows, states)
+        self.query_one(Chat).show(rows, states)
         self.update_bar(code, len(rows))
 
     def show_machine(self):
+        self.address = ops.network_address(STATE.plan)
         checks = inst.check(STATE.plan, STATE.detected)
         lines = [Text("✗ ", BAD) + Text(t) for t in checks.problems] + [Text("! ", WARN) + Text(t) for t in checks.warnings]
         self.query_one("#checks", Static).update(
@@ -582,7 +778,8 @@ class LlamactlApp(App):
 
     @on(TabbedContent.TabActivated)
     def _tab_shown(self, event: TabbedContent.TabActivated):
-        target = {"overview": Overview, "models-tab": "#models", "setup": "#plan"}.get(event.pane.id or "")
+        target = {"overview": Overview, "models-tab": "#models", "setup": "#plan", "chat": "#say"}.get(event.pane.id or "")
+        self.query_one("#log").set_class(event.pane.id == "chat", "hidden")
         if target:
             self.query_one(target).focus()
 
@@ -598,6 +795,12 @@ class LlamactlApp(App):
             self.notify(f"Still busy: {self.job}. Wait until it has finished.", severity="warning")
         else:
             self.exit()
+
+    def action_access(self):
+        if STATE.concurrency:
+            self.notify(f"Each GPU's server listens on this machine only. Its key is in {STATE.plan.server_env_file}.")
+        elif self.root():
+            self.push_screen(Access(inst.api_key(STATE.plan)))
 
     # ---- model actions
     def _row(self) -> ops.ModelRow | None:
@@ -770,7 +973,7 @@ async def screenshot_all(out_dir: str, mode: str | None = None, size: tuple[int,
     written: list[str] = []
     app = LlamactlApp()
     async with app.run_test(size=size) as pilot:
-        for number, tab in enumerate(("overview", "models-tab", "setup"), 1):
+        for number, tab in enumerate(("overview", "models-tab", "setup", "chat"), 1):
             app.action_tab(tab)
             await pilot.pause(1.5)
             path = str(Path(out_dir) / f"{number}-{tab.removesuffix('-tab')}.svg")
