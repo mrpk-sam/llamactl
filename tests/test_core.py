@@ -1,288 +1,484 @@
+import json
+import os
+import struct
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import patch
 
-import yaml
+from ruamel.yaml import YAML
 
-from llamactl import config, detect, export, installer, manage
-from llamactl.installer import InstallPlan
+from llamactl import cli, config, detect, export, gguf, installer, manage, ops, state, swapconfig
+
+LIVE_CONFIG = """\
+# my notes
+apiKeys:
+  - "${env.LLAMA_SWAP_API_KEY}"
+macros:
+  srv: /opt/llama-server
+models:
+  "chat":   # the main one
+    cmd: |
+      taskset -c 0,2 /opt/llama-server -t 8
+      -m /models/chat.gguf --port ${PORT}
+      --n-cpu-moe 6 -c 65536 --chat-template-kwargs '{"a": false}'
+    env:
+      - "LLAMA_X=1"
+    ttl: 600
+groups:
+  heavy:
+    swap: true
+    members:
+      - "chat"
+"""
 
 
-class ConfigTests(unittest.TestCase):
-    def test_model_type_detection_and_defaults(self):
-        self.assertEqual(config.guess_model_type("gemma-3-Q4_K_M.gguf"), config.ModelType.GEMMA)
-        self.assertEqual(config.guess_model_type("Mixtral-8x7B.gguf"), config.ModelType.MOE)
-        self.assertEqual(config.guess_model_type("Llama-3.gguf"), config.ModelType.DENSE)
+def parse(text):
+    return YAML(typ="safe").load(text)
 
-        spec = config.ModelSpec("mixtral", "/models/mixtral.gguf", config.ModelType.MOE)
-        config.apply_type_defaults(spec, vram_mb=12 * 1024)
-        self.assertTrue(spec.no_mmap)
-        self.assertTrue(spec.jinja)
-        self.assertEqual(spec.health_timeout, 300)
 
-    def test_rendered_config_is_valid_yaml_and_keeps_secret_external(self):
-        spec = config.ModelSpec("llama", "/models/llama.gguf")
-        rendered = config.render_config_yaml([spec], "/bin/llama-server")
-        parsed = yaml.safe_load(rendered)
+def write_gguf(path, arch="llama", **numbers):
+    """A GGUF header with the given metadata, and no tensors."""
+    def text(value):
+        raw = value.encode()
+        return struct.pack("<Q", len(raw)) + raw
+    items = [text("general.architecture") + struct.pack("<I", 8) + text(arch)]
+    items += [text(f"{arch}.{key}") + struct.pack("<II", 4, value) for key, value in numbers.items()]
+    Path(path).write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))
+
+
+def machine(arch="61", count=2, vram=11264, cuda="12.4", driver="580.1", supports=True, **kwargs):
+    devices = [detect.GPUDevice(i, "GTX 1080 Ti", vram, "6.1", arch, driver) for i in range(count)]
+    gpu = detect.GPUInfo(bool(devices), "GTX 1080 Ti", vram, "6.1", arch, driver, None, count, devices)
+    toolkit = detect.CUDAToolkit(True, cuda, "/usr/bin/nvcc", supports) if cuda else detect.CUDAToolkit()
+    system = detect.SystemInfo("cpu", 8, 32000, 28000, "ubuntu", "Ubuntu 24.04", "x86_64", True)
+    return detect.Detected(gpu=gpu, cuda=toolkit, system=system, **kwargs)
+
+
+class Sandbox(unittest.TestCase):
+    """Keeps every path llamactl writes to inside a temporary folder."""
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.dir = Path(directory.name)
+        for target, name, value in ((state, "ETC", self.dir / "etc"), (state, "STATE", self.dir / "state"),
+                                    (state, "LOGS", self.dir / "log"), (installer, "SYSTEMD_DIR", str(self.dir / "units"))):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.log = []
+
+
+class ConfigTests(Sandbox):
+    def test_removed_flag_is_only_used_where_it_still_exists(self):
+        spec = config.ModelSpec("m", "/m.gguf", n_cpu_moe=4, in_ram=True)
+        self.assertIn("--load-mode none", spec.build_cmd("srv"))
+        self.assertNotIn("--no-mmap", spec.build_cmd("srv"))
+        old = config.ServerFeatures.from_help("--ctx-size N\n--no-mmap\n--n-cpu-moe N")
+        self.assertIn("--no-mmap", spec.build_cmd("srv", old))
+        self.assertNotIn("--load-mode", spec.build_cmd("srv", old))
+
+    def test_settings_come_from_the_file_not_its_name(self):
+        path = self.dir / "looks-dense.gguf"
+        write_gguf(path, "qwen4", block_count=40, expert_count=128, context_length=8192, embedding_length=2048,
+                   **{"attention.head_count": 16, "attention.head_count_kv": 4})
+        os.truncate(path, 20 * 1024 ** 3)
+        spec = config.apply_type_defaults(config.ModelSpec("m", str(path)), 12282)
+        self.assertEqual((spec.mtype, spec.ctx, spec.in_ram), (config.ModelType.MOE, 8192, True))
+        self.assertTrue(10 < spec.n_cpu_moe < 40)
+        two_cards = config.apply_type_defaults(config.ModelSpec("m", str(path)), 2 * 12282, 2)
+        self.assertIsNone(two_cards.n_cpu_moe)
+
+    def test_dense_model_larger_than_the_card_is_left_to_llama_cpp(self):
+        path = self.dir / "dense.gguf"
+        write_gguf(path, block_count=60, context_length=32768)
+        os.truncate(path, 20 * 1024 ** 3)
+        spec = config.apply_type_defaults(config.ModelSpec("m", str(path)), 12282)
+        self.assertNotIn("-ngl", spec.build_cmd("srv"))
+
+    def test_new_config_keeps_the_key_out_and_quotes_paths(self):
+        text = config.render_config_yaml([config.ModelSpec("m", "/a b/m.gguf", gpu=1)], "/bin/llama-server")
+        parsed = parse(text)
         self.assertEqual(parsed["apiKeys"], ["${env.LLAMA_SWAP_API_KEY}"])
-        self.assertIn("llama", parsed["models"])
-        self.assertIn("-m /models/llama.gguf", parsed["models"]["llama"]["cmd"])
+        self.assertIn("-m '/a b/m.gguf'", parsed["models"]["m"]["cmd"])
+        self.assertIn("CUDA_VISIBLE_DEVICES=1", parsed["models"]["m"]["env"])
+        self.assertEqual(parse(config.render_config_yaml([], "srv"))["models"], {})
 
-    def test_api_keys_are_random_and_well_formed(self):
-        first = config.gen_api_key()
-        second = config.gen_api_key()
-        self.assertRegex(first, r"^sk-[0-9a-f]{64}$")
-        self.assertNotEqual(first, second)
-
-    def test_concurrency_unit_pins_one_model_to_one_gpu(self):
-        model = config.ModelSpec("mixtral", "/models/mixtral.gguf", config.ModelType.MOE)
-        config.apply_type_defaults(model, vram_mb=11 * 1024)
-        instance = config.ConcurrencyInstance("mixtral", model, gpu_index=1, port=8082)
-        unit = config.render_concurrency_unit(
-            instance, "/bin/llama-server", "/run/llamactl.env",
-        )
-        self.assertIn("CUDA_VISIBLE_DEVICES=1", unit)
+    def test_instance_unit_pins_the_gpu_and_hides_the_key(self):
+        instance = config.make_instance(1, 8082, "chat", "/models/chat.gguf")
+        unit = config.render_concurrency_unit(instance, "/bin/llama-server", "/etc/key.env")
+        self.assertIn("CUDA_VISIBLE_DEVICES=1 CUDA_DEVICE_ORDER=PCI_BUS_ID", unit)
         self.assertIn("--port 8082", unit)
-        self.assertIn("--alias mixtral", unit)
-        self.assertIn("Authorization", config.render_cleanup_script())
-        self.assertNotIn("--n-cpu-moe", unit)
-        self.assertNotIn("--split-mode", unit)
-
-    def test_concurrency_offload_is_per_instance_when_model_is_oversized(self):
-        model = config.ModelSpec("mixtral", "/models/mixtral.gguf", config.ModelType.MOE)
-        config.apply_concurrency_model_defaults(model)
-        instance = config.ConcurrencyInstance(
-            "mixtral", model, gpu_index=0, port=8081,
-            estimated_model_mb=13_000, gpu_vram_mb=11_264,
-        )
-        command = config.render_concurrency_command(instance, "/bin/llama-server")
-        self.assertIn("--n-cpu-moe 16", command)
-        self.assertIn("--no-mmap", command)
+        self.assertNotIn("--api-key", unit)
+        self.assertEqual(config.instance_from_dict(config.instance_to_dict(instance)), instance)
 
 
-class DetectTests(unittest.TestCase):
-    def test_detects_all_gpus_and_warns_on_mixed_architectures(self):
-        query = (
-            "0, GeForce GTX 1080 Ti, 11264, 535.1, 6.1\n"
-            "1, GeForce RTX 4090, 24564, 535.1, 8.9"
-        )
+class SwapConfigTests(Sandbox):
+    def setUp(self):
+        super().setUp()
+        self.path = self.dir / "config.yaml"
+        self.path.write_text(LIVE_CONFIG)
+        self.path.chmod(0o640)
 
-        def run(command, timeout=10):
-            if "--query-gpu=index,name,memory.total,driver_version,compute_cap" in command:
-                return query
-            return "NVIDIA-SMI 535.1 CUDA Version: 12.4"
+    def test_adding_a_model_changes_nothing_else(self):
+        self.assertTrue(swapconfig.add_model(str(self.path), config.ModelSpec("new", "/new.gguf"), "/srv",
+                                             log=self.log.append))
+        text = self.path.read_text()
+        added = parse(text)["models"].pop("new")
+        self.assertIn("-m /new.gguf", added["cmd"])
+        for line in LIVE_CONFIG.splitlines():
+            self.assertIn(line, text)
+        self.assertEqual(self.path.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(swapconfig.add_model(str(self.path), config.ModelSpec("chat", "/x"), "/srv", log=self.log.append))
 
+    def test_adding_to_an_empty_config(self):
+        self.path.write_text(config.render_config_yaml([], "srv"))
+        self.assertTrue(swapconfig.add_model(str(self.path), config.ModelSpec("a", "/a.gguf"), "/srv", log=self.log.append))
+        self.assertIn("\n    cmd: |\n", self.path.read_text())
+
+    def test_remove_also_leaves_the_groups(self):
+        swapconfig.remove_model(str(self.path), "chat", log=self.log.append)
+        parsed = parse(self.path.read_text())
+        self.assertEqual((parsed["models"], parsed["groups"]["heavy"]["members"]), ({}, []))
+
+    def test_tuning_edits_one_number(self):
+        swapconfig.set_n_cpu_moe(str(self.path), "chat", 9, log=self.log.append)
+        self.assertEqual(self.path.read_text(), LIVE_CONFIG.replace("--n-cpu-moe 6", "--n-cpu-moe 9"))
+
+    def test_rejected_config_is_not_saved_and_the_key_is_not_shown(self):
+        env = self.dir / "key.env"
+        env.write_text("LLAMA_SWAP_API_KEY=topsecretvalue\n")
+        fake = self.dir / "llama-swap"
+        fake.write_text('#!/bin/sh\ncase "$*" in --help) echo -validate;; *) echo "bad $LLAMA_SWAP_API_KEY"; exit 1;; esac\n')
+        fake.chmod(0o755)
+        self.assertFalse(swapconfig.add_model(str(self.path), config.ModelSpec("n", "/n"), "/srv", swap_bin=str(fake),
+                                              env_file=str(env), log=self.log.append))
+        self.assertEqual(self.path.read_text(), LIVE_CONFIG)
+        self.assertNotIn("topsecretvalue", "\n".join(self.log))
+        self.assertIn("bad [key]", "\n".join(self.log))
+
+
+class StateTests(Sandbox):
+    def test_rollback_restores_and_removes(self):
+        old, new, link = self.dir / "old", self.dir / "new", self.dir / "current"
+        old.write_text("before")
+        old.chmod(0o600)
+        link.symlink_to("v1")
+        run = state.Run("test")
+        run.write(old, "after")
+        run.write(new, "created")
+        run.link(link, "v2")
+        self.assertEqual(old.stat().st_mode & 0o777, 0o600)
+        self.assertTrue(state.rollback(log=self.log.append))
+        self.assertEqual((old.read_text(), new.exists(), os.readlink(link)), ("before", False, "v1"))
+        self.assertFalse(state.rollback(log=self.log.append))
+
+    def test_rollback_does_not_discard_later_edits(self):
+        path = self.dir / "file"
+        path.write_text("before")
+        state.Run("test").write(path, "after")
+        path.write_text("edited by hand")
+        self.assertFalse(state.rollback(log=self.log.append))
+        self.assertEqual(path.read_text(), "edited by hand")
+        self.assertTrue(state.rollback(log=self.log.append, force=True))
+        self.assertEqual(path.read_text(), "before")
+
+    def test_interrupted_write_keeps_the_old_file(self):
+        path = self.dir / "file"
+        path.write_text("before")
+        with patch.object(state.os, "replace", side_effect=OSError("disk")), self.assertRaises(OSError):
+            state.atomic_write(path, "after")
+        self.assertEqual(path.read_text(), "before")
+        self.assertEqual([p.name for p in self.dir.iterdir() if p.is_file()], ["file"])
+
+
+class DetectTests(Sandbox):
+    def test_gpus_are_listed_separately(self):
+        query = "0, GeForce GTX 1080 Ti, 11264, 580.1, 6.1\n1, GeForce RTX 4090, 24564, 580.1, 8.9"
         with patch.object(detect.shutil, "which", return_value="/usr/bin/nvidia-smi"), \
+             patch.object(detect, "_run", side_effect=lambda cmd, timeout=10: query if len(cmd) > 1 else "CUDA UMD Version: 13.0"):
+            found = detect.detect_gpu()
+        self.assertEqual([g.cuda_arch for g in found.devices], ["61", "89"])
+        self.assertEqual(found.cuda_umd_version, "13.0")
+        self.assertIn("mixed GPU architectures", found.warnings[0])
+
+    def test_picks_the_cuda_that_can_build_for_pascal(self):
+        def run(cmd, timeout=10):
+            new = "cuda13" in cmd[0]
+            if cmd[1] == "--version":
+                return f"release {'13.3' if new else '12.4'}, V1"
+            return "compute_75\ncompute_89" if new else "compute_61\ncompute_89"
+        with patch.object(detect, "nvcc_candidates", return_value=["/cuda13/nvcc", "/usr/bin/nvcc"]), \
              patch.object(detect, "_run", side_effect=run):
-            inventory = detect.detect_gpu()
+            self.assertEqual(detect.detect_cuda_toolkit(["61"]).nvcc_path, "/usr/bin/nvcc")
+            self.assertEqual(detect.detect_cuda_toolkit(["89"]).nvcc_path, "/cuda13/nvcc")
 
-        self.assertEqual(inventory.count, 2)
-        self.assertEqual([gpu.index for gpu in inventory.devices], [0, 1])
-        self.assertEqual([gpu.cuda_arch for gpu in inventory.devices], ["61", "89"])
-        self.assertEqual(inventory.primary.name, "GeForce GTX 1080 Ti")
-        self.assertEqual(inventory.cuda_arch, "61")
-        self.assertTrue(inventory.mixed_architectures)
-        self.assertIn("mixed GPU architectures", inventory.warnings[0])
+    def test_reads_an_existing_service(self):
+        cfg_path = self.dir / "config.yaml"
+        cfg_path.write_text(LIVE_CONFIG)
+        shown = (f"LoadState=loaded\nActiveState=active\nMainPID=42\nEnvironmentFiles=/x/key.env (ignore_errors=no)\n"
+                 f"ExecStart={{ path=/x/llama-swap ; argv[]=/x/llama-swap --config {cfg_path} --listen=:9000 -watch-config ; "
+                 "ignore_errors=no ; pid=42 }")
 
-
-class InstallerTests(unittest.TestCase):
-    @staticmethod
-    def dual_pascal(cuda_version="12.4"):
-        devices = [
-            detect.GPUDevice(0, "GTX 1080 Ti", 11264, "6.1", "61", "535"),
-            detect.GPUDevice(1, "GTX 1080 Ti", 11264, "6.1", "61", "535"),
-        ]
-        gpu = detect.GPUInfo(
-            present=True, name=devices[0].name, vram_mb=devices[0].vram_mb,
-            compute_cap="6.1", cuda_arch="61", count=2, devices=devices,
-        )
-        cuda = detect.CUDAToolkit(True, cuda_version, "/usr/local/cuda/bin/nvcc")
-        return detect.Detected(gpu=gpu, cuda=cuda)
-
-    def test_pascal_with_cuda_13_is_hard_failure(self):
-        result = installer.step_check_prereqs(
-            InstallPlan(), self.dual_pascal("13.0"), installer.Runner(dry_run=True),
-        )
-        self.assertFalse(result.ok)
-        self.assertIn("CUDA 13+ dropped Pascal support", result.message)
-        self.assertIn("CUDA 12.x", result.message)
-
-    def test_concurrency_dry_run_writes_and_verifies_each_instance(self):
-        instances = [
-            config.ConcurrencyInstance(
-                f"model-{gpu}", config.ModelSpec(f"model-{gpu}", f"/models/{gpu}.gguf"),
-                gpu, 8081 + gpu,
-            )
-            for gpu in (0, 1)
-        ]
-        plan = InstallPlan(mode=config.DeploymentMode.CONCURRENCY, instances=instances)
-        log: list[str] = []
-        results = installer.run_install(
-            plan, self.dual_pascal(), dry_run=True, log=log.append, stop_on_error=False,
-        )
-        names = [result.name for result in results]
-        self.assertIn("concurrency-units", names)
-        self.assertIn("concurrency-verify", names)
-        self.assertNotIn("llama-swap", names)
-        output = "\n".join(log)
-        self.assertIn("llamactl-server-gpu0.service", output)
-        self.assertIn("http://127.0.0.1:8082/health", output)
+        def run(cmd, timeout=10):
+            return "llama-swap.service enabled enabled" if "list-unit-files" in cmd else shown
+        with patch.object(detect.shutil, "which", return_value="/bin/x"), patch.object(detect, "_run", side_effect=run):
+            stack = detect.detect_stack()
+        self.assertEqual((stack.unit, stack.active, stack.env_file, stack.listen, stack.watch_config, stack.server_bin, stack.models),
+                         ("llama-swap.service", True, "/x/key.env", ":9000", True, "/opt/llama-server", 1))
 
 
-class ManageTests(unittest.TestCase):
-    def test_derive_model_name(self):
-        self.assertEqual(manage.derive_model_name("Qwen_3.5-Q4_K_M.gguf"), "qwen-3-5")
-        self.assertEqual(manage.derive_model_name("Qwen3-4B.IQ4_XS.gguf"), "qwen3-4b")
-        self.assertEqual(manage.derive_model_name("Gemma-4B-BF16.GGUF"), "gemma-4b")
+class InstallerTests(Sandbox):
+    def plan(self, det, **overrides):
+        plan = installer.build_plan(det, **overrides)
+        for name in ("swap_dir", "models_dir"):
+            setattr(plan, name, str(self.dir / name))
+        if not plan.adopted:
+            plan.swap_bin, plan.config_path, plan.env_file = (
+                str(self.dir / n) for n in ("llama-swap", "config.yaml", "key.env"))
+        plan.server_env_file = str(self.dir / "server.env")
+        return plan
 
-    def test_verify_gguf_header(self):
-        with tempfile.TemporaryDirectory() as directory:
-            valid = Path(directory) / "valid.gguf"
-            invalid = Path(directory) / "invalid.gguf"
-            valid.write_bytes(b"GGUFdata")
-            invalid.write_bytes(b"nope")
-            self.assertTrue(manage.verify_gguf_header(str(valid)))
-            self.assertFalse(manage.verify_gguf_header(str(invalid)))
+    def existing(self):
+        (self.dir / "live.yaml").write_text(LIVE_CONFIG)
+        (self.dir / "live.env").write_text("LLAMA_SWAP_API_KEY=original\n")
+        for name in ("llama-swap", "llama-server"):
+            (self.dir / name).write_text("#!/bin/sh\n")
+            (self.dir / name).chmod(0o755)
+        return detect.ExistingStack("my-llama-swap.service", True, False, 1, str(self.dir / "llama-swap"),
+                                    str(self.dir / "live.yaml"), str(self.dir / "live.env"), "127.0.0.1:9000", True,
+                                    str(self.dir / "llama-server"), 1)
 
-    def test_gpu_stats_returns_each_cards_vram_and_utilization(self):
-        completed = CompletedProcess(
-            [], 0, "0, 100, 11264, 5\n1, 200, 11264, 17\n", "",
-        )
-        with patch.object(manage.subprocess, "run", return_value=completed):
-            stats = manage.gpu_stats()
-        self.assertEqual([(stat.index, stat.used_mb, stat.total_mb, stat.utilization)
-                          for stat in stats], [(0, 100, 11264, 5), (1, 200, 11264, 17)])
+    def test_a_live_stack_is_adopted_untouched(self):
+        det = machine(stack=self.existing())
+        plan = self.plan(det)
+        self.assertEqual((plan.swap_url, plan.use_api_key), ("http://127.0.0.1:9000", True))
+        with patch.object(installer.os, "geteuid", return_value=0), \
+             patch.object(installer.Runner, "sh", side_effect=AssertionError("ran a command")), \
+             patch.object(installer.detect, "port_in_use", return_value=True), \
+             patch.object(installer, "http_status", side_effect=lambda url, key="", timeout=5: 200 if key == "original" else 401):
+            results = installer.run_install(plan, det, dry_run=False, log=self.log.append)
+        self.assertTrue(all(r.ok for r in results), self.log)
+        self.assertEqual((self.dir / "live.yaml").read_text(), LIVE_CONFIG)
+        self.assertEqual((self.dir / "live.env").read_text(), "LLAMA_SWAP_API_KEY=original\n")
+        self.assertEqual([c["path"] for c in state.runs()[0]["changes"]], [str(self.dir / "etc/settings.json")])
 
-    def test_search_hf_gguf_returns_pinned_download_options(self):
-        search_response = [{
-            "id": "example/Qwen-GGUF",
-            "sha": "abc123",
-            "downloads": 42,
-            "private": False,
-            "gated": False,
-            "siblings": [
-                {"rfilename": "Qwen-Q4_K_M.gguf"},
-                {"rfilename": "Qwen-mmproj.gguf"},
-                {"rfilename": "Qwen-00001-of-00002.gguf"},
-                {"rfilename": "README.md"},
-            ],
-        }]
-        detail_response = {"siblings": [
-            {"rfilename": "Qwen-Q4_K_M.gguf", "size": 4_294_967_296},
-        ]}
-        with patch.object(manage, "_hf_get_json", side_effect=[search_response, detail_response]) as get:
-            results = manage.search_hf_gguf("Qwen", limit=10)
+    def test_dry_run_writes_nothing(self):
+        det = machine()
+        before = sorted(self.dir.rglob("*"))
+        with patch.object(installer.detect, "port_in_use", return_value=False), \
+             patch.object(installer, "_free_gb", return_value=100), \
+             patch.object(installer, "resolve_engine_ref", return_value="v1"), \
+             patch.object(installer, "missing_packages", return_value=["cmake"]), \
+             patch.object(installer.subprocess, "Popen", wraps=subprocess.Popen) as started:
+            results = installer.run_install(self.plan(det), det, dry_run=True, log=self.log.append)
+        self.assertTrue(all(r.ok for r in results), self.log)
+        self.assertEqual(sorted(self.dir.rglob("*")), before)
+        changing = [c.args[0] for c in started.call_args_list if c.args[0][0] in ("bash", "git", "cmake", "systemctl", "apt-get")]
+        self.assertEqual(changing, [])
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61", "\n".join(self.log))
 
-        self.assertEqual(len(results), 1)
-        result = results[0]
-        self.assertEqual(result.quantization, "Q4_K_M")
-        self.assertEqual(result.size_bytes, 4_294_967_296)
-        self.assertEqual(
-            result.url,
-            "https://huggingface.co/example/Qwen-GGUF/resolve/abc123/Qwen-Q4_K_M.gguf?download=true",
-        )
-        self.assertIn("4.0 GiB", result.display_label)
-        self.assertIn("filter=gguf", get.call_args_list[0].args[0])
+    def problems(self, det, port_used=False, free=100, **overrides):
+        with patch.object(installer.detect, "port_in_use", return_value=port_used), \
+             patch.object(installer, "_free_gb", return_value=free):
+            return "\n".join(installer.check(self.plan(det, **overrides), det).problems)
 
-    def test_gguf_url_helpers_handle_download_query(self):
-        url = "https://huggingface.co/example/model/resolve/main/My%20Model-Q8_0.gguf?download=true"
-        self.assertTrue(manage.is_gguf_url(url))
-        self.assertEqual(manage.gguf_filename_from_url(url), "My Model-Q8_0.gguf")
+    def test_blocking_problems_are_found_before_anything_changes(self):
+        self.assertEqual(self.problems(machine()), "")
+        self.assertIn("CUDA 13+ dropped Pascal", self.problems(machine(cuda="13.0", supports=False)))
+        self.assertEqual(self.problems(machine(cuda="13.0", supports=False), install_cuda=True), "")
+        self.assertIn("no working NVIDIA GPU", self.problems(machine(count=0)))
+        self.assertIn("port 8080 is already used", self.problems(machine(), port_used=True))
+        self.assertIn("5 GB free", self.problems(machine(), free=5))
+        container = detect.ExistingStack(active=True, container=True, pid=5, swap_bin="/app/llama-swap")
+        self.assertIn("container", self.problems(machine(stack=container)))
+        model = config.make_instance(5, 8081, "a", "/missing.gguf")
+        found = self.problems(machine(stack=self.existing()), instances=[model], mode=config.DeploymentMode.CONCURRENCY)
+        for text in ("no GPU 5", "/missing.gguf", "compete for the same GPUs"):
+            self.assertIn(text, found)
 
-    def test_pool_modelcheck_iterates_authenticated_instances(self):
-        specs = [
-            config.ConcurrencyInstance(
-                f"model-{gpu}", config.ModelSpec(f"model-{gpu}", f"/{gpu}.gguf"),
-                gpu, 8081 + gpu,
-            )
-            for gpu in (0, 1)
-        ]
-        pool = manage.ServerPool.from_specs(specs, "secret")
-        seen = []
+    def test_apt_must_not_touch_the_driver_or_remove_packages(self):
+        safe = "Inst nvidia-cuda-toolkit (12.0)\nInst nvidia-cuda-dev (12.0)\nInst libnvidia-ml-dev (12)\nInst cmake (3)\nInst linux-libc-dev (6)"
+        self.assertEqual(installer.unsafe_apt_plan(safe), [])
+        for line in ("Remv docker.io [24]", "Inst libnvidia-compute-580 (580)", "Inst nvidia-driver-590 (590)",
+                     "Inst linux-image-generic (6)"):
+            self.assertEqual(len(installer.unsafe_apt_plan(safe + "\n" + line)), 1, line)
 
-        def ping(client, model, timeout=300):
-            seen.append((client.base_url, client._headers(), model))
-            return 200
+    def test_picks_an_older_compiler_when_gcc_is_too_new(self):
+        with patch.object(installer.shutil, "which", side_effect=lambda n: "/usr/bin/g++-13" if n == "g++-13" else None):
+            self.assertEqual(installer.host_compiler("12.9.1", "15.2.0"), ("/usr/bin/g++-13", None))
+        with patch.object(installer.shutil, "which", return_value=None):
+            self.assertEqual(installer.host_compiler("12.9.1", "15.2.0"), ("/usr/bin/g++-14", "g++-14"))
+        self.assertEqual(installer.host_compiler("12.9.1", "13.3.0"), (None, None))
+        self.assertEqual(installer.host_compiler("13.3", "15.2.0"), (None, None))
 
-        with patch.object(manage.SwapClient, "ping_model", ping):
-            results = manage.modelcheck(pool)
+    def test_cuda_headers_are_adapted_only_to_newer_c_libraries(self):
+        header = self.dir / "include/crt/math_functions.h"
+        header.parent.mkdir(parents=True)
+        line = "extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ double                 {}(double x);\n"
+        original = line.format("rsqrt") + line.format("sinpi") + line.format("sqrt")
+        for libc, changed in (("glibc 2.39", 0), ("glibc 2.41", 1), ("glibc 2.43", 2)):
+            header.write_text(original)
+            self.assertEqual(installer.adapt_cuda_headers(self.dir, libc), changed)
+            self.assertEqual(header.read_text().count("noexcept"), changed)
 
-        self.assertEqual(results, [("model-0", 200), ("model-1", 200)])
-        self.assertEqual(seen[0][1], {"Authorization": "Bearer secret"})
-        self.assertEqual(seen[1][0], "http://127.0.0.1:8082")
+    def test_keys_never_reach_the_log(self):
+        runner = installer.Runner(dry_run=False, log=self.log.append)
+        runner.sh("echo sk-0123456789abcdef; echo LLAMA_API_KEY=hello")
+        text = "\n".join(self.log) + runner.logfile.read_text()
+        self.assertNotIn("0123456789abcdef", text)
+        self.assertNotIn("KEY=hello", runner.logfile.read_text().split("\n", 1)[1])
 
-    def test_pool_freegpu_stops_every_unit(self):
-        pool = manage.ServerPool([
-            manage.InstanceEndpoint("a", 0, 8081, "a.service"),
-            manage.InstanceEndpoint("b", 1, 8082, "b.service"),
-        ])
-        completed = CompletedProcess([], 0, "", "")
-        with patch.object(manage.subprocess, "run", return_value=completed) as run, \
-             patch.object(manage.time, "sleep"), \
-             patch.object(manage, "gpu_mem_used_mb", return_value=0), \
-             patch.object(manage, "gpu_mem_total_mb", return_value=11264):
-            status = manage.freegpu(pool)
-        stopped = [call.args[0] for call in run.call_args_list]
-        self.assertIn(["systemctl", "stop", "a.service"], stopped)
-        self.assertIn(["systemctl", "stop", "b.service"], stopped)
-        self.assertIn("gpu1=0/11264 MiB", status)
-
-    def test_tuner_dry_run_pins_the_selected_gpu(self):
-        log: list[str] = []
-        result = manage.tune_moe(
-            "/models/moe.gguf", "/bin/llama-server", vram_budget_mb=11264,
-            gpu_index=1, dry_run=True, log=log.append,
-        )
-        self.assertTrue(result.fit)
-        self.assertIn("CUDA_VISIBLE_DEVICES=1", "\n".join(log))
+    def test_addresses(self):
+        for listen, url in ((":8080", "http://127.0.0.1:8080"), ("0.0.0.0:81", "http://127.0.0.1:81"),
+                            ("10.0.0.5:9", "http://10.0.0.5:9")):
+            self.assertEqual(installer.url_for(listen), url)
 
 
-class ExportTests(unittest.TestCase):
-    def test_bundle_contains_expected_files_without_a_baked_secret(self):
-        with tempfile.TemporaryDirectory() as directory:
-            files = export.export_bundle(InstallPlan(), directory)
-            names = {Path(path).name for path in files}
-            self.assertEqual(
-                names,
-                {
-                    "setup.sh",
-                    "config.yaml.tmpl",
-                    "llama-swap.service",
-                    "cleanup.sh",
-                    "cleanup.service",
-                    "cleanup.timer",
-                    "README.txt",
-                },
-            )
-            setup = (Path(directory) / "setup.sh").read_text()
-            self.assertIn("openssl rand -hex 32", setup)
-            self.assertNotRegex(setup, r"sk-[0-9a-f]{64}")
+class ManageTests(Sandbox):
+    def test_model_list_is_returned(self):
+        with patch.object(manage.SwapClient, "_get", return_value=(200, '{"data": [{"id": "a"}]}')):
+            self.assertEqual(manage.SwapClient().list_models(), ["a"])
+        with patch.object(manage.SwapClient, "_get", return_value=(401, "")):
+            self.assertEqual(manage.SwapClient().models_status(), (401, []))
 
-    def test_concurrency_bundle_contains_one_unit_per_gpu(self):
-        instances = [
-            config.ConcurrencyInstance(
-                f"model-{gpu}", config.ModelSpec(f"model-{gpu}", f"/models/{gpu}.gguf"),
-                gpu, 8081 + gpu, gpu_vram_mb=11264,
-            )
-            for gpu in (0, 1)
-        ]
-        plan = InstallPlan(
-            mode=config.DeploymentMode.CONCURRENCY, instances=instances,
-            cuda_arches=["61"],
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            files = export.export_bundle(plan, directory)
-            names = {Path(path).name for path in files}
-            self.assertEqual(names, {
-                "setup.sh", "README.txt", "llamactl-server-gpu0.service",
-                "llamactl-server-gpu1.service",
-            })
-            setup = (Path(directory) / "setup.sh").read_text()
-            self.assertIn("openssl rand -hex 32", setup)
-            self.assertNotRegex(setup, r"sk-[0-9a-f]{64}")
-            self.assertNotIn("llama-swap.service", setup)
+    def test_names(self):
+        for filename, name in (("Qwen_3.5-Q4_K_M.gguf", "qwen-3-5"), ("Qwen3-4B.IQ4_XS.gguf", "qwen3-4b"),
+                               ("Big-UD-Q4_K_XL-00001-of-00002.gguf", "big"), ("Gemma-4B-BF16.GGUF", "gemma-4b")):
+            self.assertEqual(manage.derive_model_name(filename), name)
+
+    def test_search_offers_complete_models_only(self):
+        files = {"A-Q4_K_M.gguf": 1, "mmproj-A.gguf": 1, "B-Q8_0-00001-of-00002.gguf": 2, "B-Q8_0-00002-of-00002.gguf": 3,
+                 "C-Q8_0-00001-of-00002.gguf": 9}
+        found = [{"id": "x/y", "sha": "abc", "siblings": [{"rfilename": f} for f in files]}]
+        sizes = {"siblings": [{"rfilename": f, "size": s} for f, s in files.items()]}
+        with patch.object(manage, "_hf_get_json", side_effect=[found, sizes]):
+            results = manage.search_hf_gguf("a")
+        self.assertEqual([(r.filename, r.parts, r.size_bytes) for r in results],
+                         [("A-Q4_K_M.gguf", 1, 1), ("B-Q8_0-00001-of-00002.gguf", 2, 5)])
+        self.assertIn("/resolve/abc/", results[0].url)
+
+    def test_search_for_the_limit_always_ends_at_the_smallest(self):
+        for high in (0, 1, 24, 61):
+            for limit in range(high + 2):
+                for guess in (0, high // 2, high, 99):
+                    tried = []
+
+                    def fits(n):
+                        tried.append(n)
+                        return n >= limit
+                    self.assertEqual(manage.smallest_that_fits(fits, 0, high, guess), limit if limit <= high else None)
+                    self.assertEqual(len(tried), len(set(tried)))
+                    self.assertLess(len(tried), 10)
+
+    def test_tuning_uses_the_models_own_command(self):
+        words, path = manage.server_command(parse(LIVE_CONFIG)["models"]["chat"]["cmd"])
+        self.assertEqual(path, "/models/chat.gguf")
+        self.assertEqual(words[:4], ["taskset", "-c", "0,2", "/opt/llama-server"])
+        self.assertNotIn("--n-cpu-moe", words)
+        self.assertIn('{"a": false}', words)
+        resized, _ = manage.server_command(parse(LIVE_CONFIG)["models"]["chat"]["cmd"], 4096)
+        self.assertEqual(resized[resized.index("--port") + 2:][0:2], ["-c", "4096"])
+        self.assertIsNone(manage.server_command("python x.py")[0])
+
+    def test_pool_stops_every_unit(self):
+        pool = manage.ServerPool([manage.InstanceEndpoint("a", 0, 8081, "a.service"),
+                                  manage.InstanceEndpoint("b", 1, 8082, "b.service")])
+        with patch.object(manage.subprocess, "run", return_value=CompletedProcess([], 0, "", "")) as run:
+            self.assertTrue(pool.stop_all())
+        self.assertEqual([c.args[0][2] for c in run.call_args_list], ["a.service", "b.service"])
+
+
+class ExportTests(Sandbox):
+    def export(self, **overrides):
+        plan = installer.build_plan(machine(), engine_ref="v1.2.0", **overrides)
+        files = {Path(f).name: Path(f).read_text() for f in export.export_bundle(plan, str(self.dir / "out"))}
+        subprocess.run(["bash", "-n", str(self.dir / "out/setup.sh")], check=True)
+        self.assertNotRegex(files["setup.sh"], r"sk-[0-9a-f]{20}|@[A-Z_]+@")
+        return files
+
+    def test_swap_bundle(self):
+        files = self.export()
+        self.assertEqual(set(files), {"setup.sh", "config.yaml", "llama-swap.service", "README.txt"})
+        self.assertIn("CUDA_ARCHES=61", files["setup.sh"])
+
+    def test_concurrency_bundle(self):
+        files = self.export(mode=config.DeploymentMode.CONCURRENCY,
+                            instances=[config.make_instance(g, 8081 + g, f"m{g}", "/m.gguf") for g in (0, 1)])
+        self.assertEqual(set(files), {"setup.sh", "README.txt", "llamactl-server-gpu0.service", "llamactl-server-gpu1.service"})
+
+
+class CliTests(Sandbox):
+    def test_changes_need_a_confirmation(self):
+        with patch.object(cli.detect_mod, "detect_all", return_value=machine()), \
+             patch.object(cli.os, "geteuid", return_value=0), patch.object(cli.sys.stdin, "isatty", return_value=False), \
+             patch.object(installer, "run_install", return_value=[installer.StepResult("x", True)]) as run, \
+             patch("builtins.print"):
+            self.assertEqual(cli.main(["install"]), 1)
+            self.assertEqual([c.kwargs["dry_run"] for c in run.call_args_list], [True])
+
+    def test_detect_prints_json(self):
+        with patch.object(cli.detect_mod, "detect_all", return_value=machine()), patch("builtins.print") as out:
+            self.assertEqual(cli.main(["detect"]), 0)
+        self.assertEqual(json.loads(out.call_args.args[0])["gpu"]["count"], 2)
+
+
+class AppTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        from llamactl import app
+        self.app = app
+        rows = [ops.ModelRow("chat", 5 << 30, "8192"), ops.ModelRow("code", server=False)]
+        reply = '{"data": [{"id": "chat"}, {"id": "code"}], "running": [{"model": "chat", "state": "ready"}]}'
+        for target, name, value in ((app.detect_mod, "detect_all", lambda: machine(stack=detect.ExistingStack(
+                                        "llama-swap.service", True, watch_config=True, models=2))),
+                                    (manage.SwapClient, "_get", lambda *a, **k: (200, reply)),
+                                    (app.ops, "model_rows", lambda plan: rows), (app.os, "geteuid", lambda: 0)):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        app.STATE.load()
+
+    async def test_tabs_and_live_state_in_a_small_window(self):
+        async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+            await pilot.pause(0.3)
+            table = pilot.app.query_one("#models")
+            self.assertEqual([str(table.get_row_at(i)[0]) for i in range(2)], ["●", " "])
+            for key, tab in (("2", "models-tab"), ("3", "setup"), ("1", "overview")):
+                await pilot.press(key)
+                self.assertEqual(pilot.app.query_one("TabbedContent").active, tab)
+
+    async def test_removing_asks_twice_when_a_model_is_loaded(self):
+        with patch.object(swapconfig, "remove_model", return_value=True) as remove:
+            async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+                await pilot.press("2")
+                await pilot.pause(0.3)
+                await pilot.press("d", "enter")        # Enter lands on Cancel
+                await pilot.pause(0.2)
+                remove.assert_not_called()
+                await pilot.press("d", "y")
+                await pilot.pause(0.5)                  # now: this unloads chat, continue?
+                remove.assert_not_called()
+                await pilot.press("y")
+                await pilot.pause(0.3)
+                self.assertEqual(remove.call_args.args[1], "chat")
+
+    async def test_does_not_quit_in_the_middle_of_a_job(self):
+        import threading
+        release = threading.Event()
+        async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+            pilot.app.start("something", lambda emit: release.wait(5))
+            await pilot.press("q")
+            self.assertTrue(pilot.app.is_running)
+            release.set()
+
+
+class GGUFTests(Sandbox):
+    def test_reads_metadata(self):
+        write_gguf(self.dir / "m.gguf", "gemma4", block_count=7)
+        info = gguf.model_info(self.dir / "m.gguf")
+        self.assertEqual((info.architecture, info.layers, info.is_moe), ("gemma4", 7, False))
 
 
 if __name__ == "__main__":

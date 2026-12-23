@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "llamactl"
-version = "0.1.0"
-description = "TUI to install, manage, and export a llama-swap + llama.cpp local inference stack"
+dynamic = ["version"]
+description = "Set up and run local models with llama.cpp and llama-swap, from a terminal"
 readme = "README.md"
 license = {file = "LICENSE"}
 requires-python = ">=3.10"
 dependencies = [
     "textual>=8.0",
     "rich>=13.0",
-    "pyyaml>=6.0",
+    "ruamel.yaml>=0.18",
 ]
 
 [project.scripts]
@@ -20,3 +20,6 @@ llamactl = "llamactl.cli:main"
 
 [tool.setuptools]
 packages = ["llamactl"]
+
+[tool.setuptools.dynamic]
+version = {attr = "llamactl.__version__"}

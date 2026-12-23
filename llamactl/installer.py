@@ -1,38 +1,52 @@
 """
-Installer for llamactl — the only module that touches the system.
+Installer for llamactl: with manage.py, the only code that changes the system.
 
-Design rules (all learned the hard way in this build):
-  - DRY-RUN FIRST: every step can print instead of execute. `llamactl install
-    --dry-run` shows the full plan before anything runs.
-  - IDEMPOTENT: re-running is safe. Steps check current state and skip/refresh
-    rather than blindly redoing or duplicating.
-  - BACK UP BEFORE OVERWRITE: any file we replace is copied to .bak-<timestamp>
-    first (the habit that saved the config more than once).
-  - VERIFY: after wiring auth, actually test 401-without-key / 200-with-key
-    locally before declaring success.
+It is written for machines that are already doing a job:
 
-Nothing here is GPU- or systemd-specific enough to fail catastrophically in a
-dry run, so the plan can be reviewed on any box. Real execution is gated behind
-dry_run=False and obviously needs the real hardware/root on the target.
+  * What exists is kept. A llama-swap that is already installed is adopted with
+    its own paths, config, API key and service. Nothing of it is rewritten.
+  * Checks come first. Problems are reported before anything has been changed.
+  * It never installs or replaces a GPU driver, never reboots, and refuses an apt
+    install that would remove packages or touch the driver.
+  * llama.cpp is built in its own folder per version, away from any other copy.
+  * Every file and service it changes is recorded, so `llamactl rollback` undoes it.
 """
 from __future__ import annotations
 
-import datetime
+import hashlib
+import json
 import os
+import re
+import shlex
 import shutil
+import signal
 import subprocess
+import tarfile
+import tempfile
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
 from . import config as cfg
-from . import detect
+from . import detect, manage, state, swapconfig
+
+ENGINES_DIR = "/usr/local/lib/llama.cpp"
+LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
+FALLBACK_REF = "v1.2.0"             # used when GitHub can't be asked for the newest release
+SYSTEMD_DIR = "/etc/systemd/system"
+BUILD_DISK_GB = 12
+CUDA_VERSION = "12.9.1"             # the last CUDA series that builds for GTX 10xx and older
+CUDA_REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/"
+CUDA_PARTS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl", "cuda_nvml_dev", "libcublas", "cuda_profiler_api")
+NEWEST_GCC = {12: 14, 13: 15}       # newest gcc each CUDA series accepts
+DEFAULT_UNIT = "llama-swap.service"
 
 
 # ----------------------------------------------------------------------------
-# Step result plumbing
+# Plan
 # ----------------------------------------------------------------------------
 @dataclass
 class StepResult:
@@ -43,370 +57,721 @@ class StepResult:
     detail: str = ""
 
 
+def default_models_dir() -> str:
+    return next((p for p in ("/srv/models", "/mnt/data/models") if Path(p).is_dir()), "/srv/models")
+
+
 @dataclass
 class InstallPlan:
-    """Everything the installer needs; produced from detection + user choices."""
-    # paths
-    llamacpp_src: str = "/root/llama.cpp"
-    server_bin: str = "/root/llama.cpp/build/bin/llama-server"
+    """Everything the installer needs; from detection, saved settings and options."""
+    server_bin: str = f"{ENGINES_DIR}/current/build/bin/llama-server"
+    engine_ref: str = "latest"        # llama.cpp release tag, branch or commit
     swap_dir: str = "/root/llama-swap"
     swap_bin: str = "/root/llama-swap/llama-swap"
     config_path: str = "/root/llama-swap/config.yaml"
     env_file: str = "/root/llama-swap/llama-swap.env"
-    models_dir: str = "/mnt/data/models"
-    cleanup_script: str = "/usr/local/bin/llamactl-idle-cleanup.sh"
-    # unit paths
-    swap_unit: str = "/etc/systemd/system/llama-swap.service"
-    cleanup_service: str = "/etc/systemd/system/llamactl-idle-cleanup.service"
-    cleanup_timer: str = "/etc/systemd/system/llamactl-idle-cleanup.timer"
-    # config
+    server_env_file: str = "/etc/llamactl/llama-server.env"   # concurrency mode
+    models_dir: str = field(default_factory=default_models_dir)
+    swap_unit: str = DEFAULT_UNIT
     cuda_arch: str = "89"
+    cuda_arches: list[str] = field(default_factory=list)
     nvcc_path: str = "/usr/local/cuda/bin/nvcc"
     gcc_compat: str | None = None
     listen: str = "0.0.0.0:8080"
-    swap_url: str = "http://localhost:8080"
     user: str = "root"
-    cleanup_minutes: int = 15
     use_api_key: bool = True
-    api_key: str = ""                 # generated if empty
     models: list[cfg.ModelSpec] = field(default_factory=list)
     mode: cfg.DeploymentMode = cfg.DeploymentMode.SWAP
     instances: list[cfg.ConcurrencyInstance] = field(default_factory=list)
-    cuda_arches: list[str] = field(default_factory=list)
-    # llama-swap release
-    swap_version: str = "latest"      # or pinned like "v240"
+    install_cuda: bool = False        # may download NVIDIA's CUDA 12 compiler
+    idle_cleanup: bool = False        # optional unload timer; ttl already unloads idle models
+    cleanup_minutes: int = 15
+    adopted: bool = False             # an existing llama-swap is being used as is
+
+    @property
+    def swap_url(self) -> str:
+        return url_for(self.listen)
+
+    @property
+    def port(self) -> int:
+        return port_of(self.listen)
+
+
+def port_of(listen: str) -> int:
+    match = re.search(r":(\d+)$", listen or "")
+    return int(match.group(1)) if match else 8080
+
+
+def url_for(listen: str) -> str:
+    """The address to reach a listener from this machine."""
+    host = (listen or "").rsplit(":", 1)[0].strip("[]")
+    if host in ("", "0.0.0.0", "::", "*"):
+        host = "127.0.0.1"
+    return f"http://{host}:{port_of(listen)}"
+
+
+SAVED = ("server_bin", "swap_dir", "swap_bin", "config_path", "env_file", "models_dir",
+         "swap_unit", "listen", "use_api_key")
+
+
+def build_plan(det: detect.Detected, **overrides) -> InstallPlan:
+    """Defaults, then saved settings, then what is really running, then explicit options."""
+    plan = InstallPlan()
+    saved = state.load_settings()
+    for name in SAVED:
+        if saved.get(name) is not None:
+            setattr(plan, name, saved[name])
+    try:
+        plan.mode = cfg.DeploymentMode(saved.get("mode", "swap"))
+        plan.instances = [cfg.instance_from_dict(item) for item in saved.get("instances", [])]
+    except (ValueError, KeyError, TypeError):
+        pass
+    stack = det.stack
+    if stack.present and not stack.container:
+        plan.adopted = True
+        plan.swap_unit = stack.unit or plan.swap_unit
+        plan.swap_bin = stack.swap_bin or plan.swap_bin
+        plan.swap_dir = str(Path(plan.swap_bin).parent)
+        plan.config_path = stack.config_path or plan.config_path
+        plan.listen = stack.listen or ":8080"
+        plan.server_bin = stack.server_bin or plan.server_bin
+        plan.env_file = stack.env_file or plan.env_file
+        try:
+            plan.use_api_key = bool(swapconfig.load(plan.config_path).get("apiKeys"))
+        except (OSError, ValueError):
+            pass
+    arches = list(dict.fromkeys(g.cuda_arch for g in det.gpus if g.cuda_arch))
+    if arches:
+        plan.cuda_arches, plan.cuda_arch = arches, arches[0]
+    if det.cuda.nvcc_path:
+        plan.nvcc_path = det.cuda.nvcc_path
+    for name, value in overrides.items():
+        if value is not None:
+            setattr(plan, name, value)
+    vram = {gpu.index: gpu.vram_mb for gpu in det.gpus}
+    for instance in plan.instances:
+        instance.gpu_vram_mb = vram.get(instance.gpu_index, instance.gpu_vram_mb)
+    return plan
+
+
+def settings_text(plan: InstallPlan) -> str:
+    data = {name: getattr(plan, name) for name in SAVED}
+    data["mode"] = plan.mode.value
+    data["instances"] = [cfg.instance_to_dict(item) for item in plan.instances]
+    return json.dumps(data, indent=2) + "\n"
+
+
+# ----------------------------------------------------------------------------
+# Running commands
+# ----------------------------------------------------------------------------
+_KEY = re.compile(r"sk-[A-Za-z0-9_-]{8,}|(?<=LLAMA_SWAP_API_KEY=)\S+|(?<=LLAMA_API_KEY=)\S+")
 
 
 class Runner:
-    """Wraps command execution with dry-run + logging."""
-    def __init__(self, dry_run: bool = True, log: Callable[[str], None] | None = None):
-        self.dry_run = dry_run
-        self.log = log or print
+    """Runs commands and writes files, or only says what it would do."""
 
-    def sh(self, cmd: str, timeout: int = 3600) -> tuple[bool, str]:
+    def __init__(self, dry_run: bool = True, log: Callable[[str], None] | None = None,
+                 title: str = "install"):
+        self.dry_run = dry_run
+        self._out = log or print
+        self.run = state.Run(title)
+        self.logfile: Path | None = None
+        if not dry_run:
+            state.LOGS.mkdir(parents=True, exist_ok=True)
+            self.logfile = state.LOGS / f"{self.run.id}.log"
+            self.logfile.touch(mode=0o600)
+
+    def _file(self, text: str) -> None:
+        if self.logfile:
+            with self.logfile.open("a") as handle:
+                handle.write(_KEY.sub("[key]", text) + "\n")
+
+    def log(self, text: str) -> None:
+        self._file(text)
+        try:
+            self._out(_KEY.sub("[key]", text))
+        except OSError:
+            pass        # the SSH session is gone; the log file carries on
+
+    def sh(self, cmd: str, timeout: int = 7200, env: dict | None = None) -> tuple[bool, str]:
         if self.dry_run:
             self.log(f"[DRY] $ {cmd}")
             return True, ""
         self.log(f"$ {cmd}")
-        try:
-            out = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True,
-                timeout=timeout, check=False,
-            )
-            combined = (out.stdout or "") + (out.stderr or "")
-            return out.returncode == 0, combined
-        except subprocess.TimeoutExpired:
-            return False, f"timeout after {timeout}s"
+        process = subprocess.Popen(["bash", "-o", "pipefail", "-c", cmd], text=True, errors="replace",
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+                                   stdin=subprocess.DEVNULL, env={**os.environ, **(env or {})})
+        started = shown = time.monotonic()
+        tail: list[str] = []
+        errors: list[str] = []               # parallel builds bury these far above the end
+        assert process.stdout
+        for line in process.stdout:          # ends when the command does
+            line = line.rstrip()
+            self._file(line)
+            tail = (tail + [line])[-40:]
+            if len(errors) < 6 and re.search(r"\berror\b[^/]*:|^E: |cannot find", line, re.I) and "warning" not in line.lower():
+                errors.append(line[:400])
+            now = time.monotonic()
+            if now - shown > 10 and line:
+                shown = now
+                self.log(f"  … {line[:150]}")
+            if now - started > timeout:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait()
+                return False, f"stopped after {timeout} s"
+        process.stdout.close()
+        if process.wait() == 0:
+            return True, "\n".join(tail)
+        return False, "\n".join(tail[-8:] + (["first errors:"] + errors if errors else []))
 
-    def write_file(self, path: str, content: str, mode: int | None = None, backup: bool = True):
-        p = Path(path)
+    def write(self, path: str, content: str, mode: int | None = None) -> None:
         if self.dry_run:
-            self.log(f"[DRY] write {path} ({len(content)} bytes"
-                     + (f", chmod {oct(mode)}" if mode else "") + ")")
-            if backup and p.exists():
-                self.log(f"[DRY]   would back up existing {path}")
+            verb = "update" if Path(path).exists() else "create"
+            self.log(f"[DRY] {verb} {path}" + (f" (mode {mode:o})" if mode else ""))
             return
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if backup and p.exists():
-            ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-            bak = f"{path}.bak-{ts}"
-            shutil.copy2(path, bak)
-            self.log(f"  backed up existing -> {bak}")
-        p.write_text(content)
-        if mode is not None:
-            os.chmod(path, mode)
-        self.log(f"  wrote {path}")
+        backup = self.run.write(path, content, mode)
+        self.log(f"  wrote {path}" + (f" (previous version kept in {backup})" if backup else ""))
 
 
 # ----------------------------------------------------------------------------
-# Individual steps — each returns a StepResult
+# Checks: read only, reported before anything is changed
 # ----------------------------------------------------------------------------
-def step_check_prereqs(plan: InstallPlan, det: detect.Detected, r: Runner) -> StepResult:
-    problems = []
+@dataclass
+class Checks:
+    problems: list[str] = field(default_factory=list)   # stop the install
+    warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+def needs_build(plan: InstallPlan) -> bool:
+    return not os.access(plan.server_bin, os.X_OK)
+
+
+def _free_gb(path: str) -> int:
+    probe = Path(path)
+    while not probe.exists():
+        probe = probe.parent
+    return shutil.disk_usage(probe).free // 1024 ** 3
+
+
+def check(plan: InstallPlan, det: detect.Detected) -> Checks:
+    c = Checks()
+    stack = det.stack
+    build = needs_build(plan)
+    concurrent = plan.mode == cfg.DeploymentMode.CONCURRENCY
+
+    if stack.container and not concurrent:
+        c.problems.append("llama-swap already runs here in a container. llamactl can't manage that one's "
+                          "files; stop the container first if you want llamactl to install its own")
+    elif stack.present:
+        c.notes.append(f"found llama-swap ({stack.unit or 'started by hand'}, {'running' if stack.active else 'stopped'}, "
+                       f"{stack.models} models): keeping its config, API key and service as they are")
+        if not Path(plan.config_path).exists():
+            c.problems.append(f"the installed llama-swap uses {plan.config_path}, which does not exist")
+    if not det.system.systemd:
+        c.problems.append("systemd is not running; llamactl installs systemd services")
+
+    # GPU and driver
     if not det.gpu.present:
-        problems.append("no NVIDIA GPU detected (nvidia-smi missing/failed)")
-    if not det.cuda.nvcc_present and not r.dry_run:
-        problems.append("nvcc not found — install CUDA toolkit and set nvcc path")
-    pascal = (det.gpu.cuda_arch == "61" or (det.gpu.compute_cap or "").startswith("6.")
-              or any(
-        gpu.cuda_arch == "61" or (gpu.compute_cap or "").startswith("6.")
-        for gpu in det.gpus
-    ))
-    try:
-        cuda_major = int((det.cuda.nvcc_version or "0").split(".", 1)[0])
-    except ValueError:
-        cuda_major = 0
-    if pascal and cuda_major >= 13:
-        problems.append(
-            f"Pascal GPU detected with CUDA toolkit {det.cuda.nvcc_version}; CUDA 13+ "
-            "dropped Pascal support — install CUDA 12.x and point nvcc_path at it"
-        )
-    if plan.mode == cfg.DeploymentMode.CONCURRENCY:
+        c.problems.append("no working NVIDIA GPU (nvidia-smi is missing or failed). Install the driver yourself "
+                          "first; on a remote machine llamactl deliberately won't do it")
+    pascal = any((g.cuda_arch or "") in ("52", "60", "61", "62", "70") for g in det.gpus)
+    for warning in det.gpu.warnings:
+        c.warnings.append(warning)
+    if pascal:
+        c.notes.append(cfg.pascal_quant_advisory("61") or "")
+        driver = int((det.gpu.driver_version or "0").split(".")[0] or 0)
+        if driver:
+            c.warnings.append(f"keep this machine on NVIDIA driver 580 or older (now {det.gpu.driver_version}): "
+                              "later drivers dropped these GPUs")
+
+    # Compiler, only if something has to be built
+    if build and not plan.server_bin.startswith(ENGINES_DIR):
+        c.problems.append(f"the llama-server in use, {plan.server_bin}, is missing or not executable")
+    elif build:
+        if det.cuda.nvcc_present and det.cuda.supports_gpus is not False:
+            c.notes.append(f"will build llama.cpp with CUDA {det.cuda.nvcc_version} ({det.cuda.nvcc_path})")
+        elif plan.install_cuda:
+            c.notes.append(f"will download NVIDIA's CUDA {CUDA_VERSION} compiler (about 1 GB) into {ENGINES_DIR}; "
+                           "the driver and other CUDA versions are left alone")
+        else:
+            why = (f"CUDA {det.cuda.nvcc_version} can't build for these GPUs"
+                   + ("; CUDA 13+ dropped Pascal support, you need CUDA 12.x" if pascal else "")
+                   if det.cuda.nvcc_present else "no CUDA compiler (nvcc) found")
+            c.problems.append(f"{why}. Add --install-cuda to download NVIDIA's CUDA {CUDA_VERSION} compiler; "
+                              "it goes in its own folder and leaves the driver alone")
+        free = _free_gb(ENGINES_DIR)
+        if free < BUILD_DISK_GB:
+            c.problems.append(f"only {free} GB free for the llama.cpp build; it needs about {BUILD_DISK_GB} GB")
+        if not shutil.which("apt-get") and not all(shutil.which(t) for t in ("git", "cmake", "g++")):
+            c.problems.append(f"llamactl installs build tools with apt; on {det.system.os_name or 'this system'} "
+                              "install git, cmake, a C++ compiler and OpenSSL headers yourself")
+        if (det.system.ram_available_mb or 99999) < 3000:
+            c.warnings.append("less than 3 GB of RAM is free; the build may be slow or run out of memory")
+    else:
+        c.notes.append(f"using the existing {plan.server_bin}")
+    if det.system.machine not in (None, "x86_64", "aarch64"):
+        c.problems.append(f"unsupported processor type {det.system.machine}")
+
+    # Ports and other GPU users
+    if concurrent:
         if not plan.instances:
-            problems.append("concurrency mode needs at least one GPU/model instance assignment")
-        problems.extend(cfg.validate_concurrency_instances(plan.instances))
-        detected_indexes = {gpu.index for gpu in det.gpus}
-        unknown = sorted({instance.gpu_index for instance in plan.instances} - detected_indexes)
-        if unknown and det.gpu.present:
-            problems.append(f"assigned GPU indexes not detected: {', '.join(map(str, unknown))}")
-    if det.gpu.present and det.gpu.cuda_arch and det.gpu.cuda_arch != plan.cuda_arch:
-        # not fatal; just informative — user may have overridden
-        pass
-    if problems:
-        return StepResult("prereqs", ok=False, message="; ".join(problems))
-    notes = list(det.gpu.warnings)
-    for gpu in det.gpus:
-        advisory = cfg.pascal_quant_advisory(gpu.cuda_arch)
-        if advisory and advisory not in notes:
-            notes.append(advisory)
-    message = "prereqs look OK"
-    if notes:
-        message += "; " + "; ".join(notes)
-    return StepResult("prereqs", ok=True, message=message)
+            c.problems.append("concurrency mode needs at least one --instance GPU:PORT:NAME:PATH")
+        c.problems += cfg.validate_concurrency_instances(plan.instances)
+        known = {gpu.index for gpu in det.gpus}
+        for instance in plan.instances:
+            if det.gpu.present and instance.gpu_index not in known:
+                c.problems.append(f"there is no GPU {instance.gpu_index}")
+            if not Path(instance.model.path).is_file():
+                c.problems.append(f"model file not found: {instance.model.path}")
+            if detect.port_in_use(instance.port) and not Path(SYSTEMD_DIR, instance.unit_name).exists():
+                c.problems.append(f"port {instance.port} is already in use")
+        if stack.active:
+            c.problems.append("llama-swap is running and would compete for the same GPUs. "
+                              f"Stop it first (systemctl disable --now {stack.unit or 'llama-swap'})")
+    elif not stack.present and detect.port_in_use(plan.port):
+        c.problems.append(f"port {plan.port} is already used by another program; choose one with --listen 0.0.0.0:PORT")
+    busy = [p for p in det.gpu_processes if p.name not in ("llama-server",)]
+    if busy:
+        users = ", ".join(sorted({f"{p.name} ({p.used_mb or '?'} MiB)" for p in busy}))
+        c.warnings.append(f"other programs are using the GPU: {users}. Models get less memory than the card has")
+    if not plan.adopted and not concurrent and plan.listen.startswith(("0.0.0.0", ":")):
+        c.notes.append(f"llama-swap will be reachable from the network on port {plan.port}, protected by its API key; "
+                       f"use --listen 127.0.0.1:{plan.port} to keep it local")
+    c.notes = [n for n in c.notes if n]
+    return c
 
 
-def step_apt_deps(plan: InstallPlan, r: Runner) -> StepResult:
-    ok, out = r.sh("sudo apt-get update && sudo apt-get install -y "
-                   "build-essential cmake git libssl-dev libcurl4-openssl-dev")
-    return StepResult("apt-deps", ok=ok, message="build deps installed" if ok else "apt failed",
-                      detail=out[-500:])
+# ----------------------------------------------------------------------------
+# Steps
+# ----------------------------------------------------------------------------
+BUILD_PACKAGES = ("build-essential", "cmake", "git", "libssl-dev", "ca-certificates")
+APT_ENV = {"DEBIAN_FRONTEND": "noninteractive", "NEEDRESTART_MODE": "l", "NEEDRESTART_SUSPEND": "1"}
+_DRIVER_PACKAGE = re.compile(r"^Inst ((?:lib)?nvidia-(?!cuda-|profiler|opencl|visual|ml-dev)\S+|linux-(?:image|modules|headers|generic|signed|nvidia|oem|hwe)\S*)", re.M)
 
 
-def step_build_llamacpp(plan: InstallPlan, r: Runner) -> StepResult:
-    # idempotent-ish: if the binary already exists, we still rebuild only when asked.
-    if Path(plan.server_bin).exists() and not r.dry_run:
-        r.log(f"  {plan.server_bin} exists — rebuilding to pick up flags")
-    if not Path(plan.llamacpp_src).exists():
-        ok, out = r.sh(f"git clone https://github.com/ggml-org/llama.cpp {plan.llamacpp_src}")
-        if not ok:
-            return StepResult("build", ok=False, message="git clone failed", detail=out[-500:])
-    arches: str | list[str] = plan.cuda_arches or plan.cuda_arch
-    cmds = cfg.render_build_commands(
-        cuda_arch=arches, nvcc_path=plan.nvcc_path,
-        src_dir=plan.llamacpp_src, gcc_compat=plan.gcc_compat,
-    )
-    # skip the apt line here (handled in step_apt_deps); run cmake+build
-    build_cmds = [c for c in cmds if c.startswith(("cmake", "cd"))]
-    joined = " && ".join(build_cmds)
-    ok, out = r.sh(joined, timeout=7200)
-    return StepResult("build", ok=ok,
-                      message="llama.cpp built with CUDA+OpenSSL" if ok else "build failed",
-                      detail=out[-800:])
+def missing_packages() -> list[str]:
+    return [p for p in BUILD_PACKAGES if detect._dpkg_installed(p) is False]
 
 
-def _latest_swap_asset_url() -> str | None:
-    """Best-effort resolve the linux amd64 llama-swap release asset."""
-    api = "https://api.github.com/repos/mostlygeek/llama-swap/releases/latest"
+def unsafe_apt_plan(simulation: str) -> list[str]:
+    """What in an `apt-get install -s` plan must not happen on a machine in use."""
+    removed = [f"removes {name}" for name in re.findall(r"^Remv (\S+)", simulation, re.M)]
+    return removed + [f"changes the GPU driver or kernel: {name}" for name in _DRIVER_PACKAGE.findall(simulation)]
+
+
+def host_compiler(cuda_version: str | None, gcc_version: str | None) -> tuple[str | None, str | None]:
+    """(older g++ to use, package that provides it) when the system gcc is too new for this CUDA."""
     try:
-        with urllib.request.urlopen(api, timeout=15) as resp:
-            import json
-            data = json.load(resp)
-        for asset in data.get("assets", []):
-            n = asset.get("name", "")
-            if "linux" in n and "amd64" in n and n.endswith(".tar.gz"):
-                return asset.get("browser_download_url")
-    except Exception:
-        return None
-    return None
+        newest = NEWEST_GCC[int((cuda_version or "").split(".")[0])]
+    except (ValueError, KeyError):
+        return None, None
+    if not gcc_version or int(gcc_version.split(".")[0]) <= newest:
+        return None, None
+    for major in range(newest, 10, -1):
+        path = shutil.which(f"g++-{major}")
+        if path:
+            return path, None
+    return f"/usr/bin/g++-{newest}", f"g++-{newest}"
+
+
+def _apt_gcc_version() -> str | None:
+    """The gcc that build-essential would install."""
+    match = re.search(r"Candidate: (?:\d+:)?(\d+[\d.]*)", detect._run(["apt-cache", "policy", "gcc"]) or "")
+    return match.group(1) if match else None
+
+
+def step_packages(plan: InstallPlan, r: Runner) -> StepResult:
+    if not needs_build(plan):
+        return StepResult("packages", True, True, "nothing to build")
+    packages = missing_packages()
+    toolkit = detect.detect_cuda_toolkit(plan.cuda_arches)
+    version = CUDA_VERSION if not toolkit.nvcc_present or toolkit.supports_gpus is False else toolkit.nvcc_version
+    gcc = detect.detect_build_env().gcc_version or _apt_gcc_version()
+    compiler, package = host_compiler(version, gcc)
+    plan.gcc_compat = plan.gcc_compat or compiler
+    if package:
+        packages.append(package)
+    if not packages:
+        return StepResult("packages", True, True, "build tools already installed")
+    names = " ".join(packages)
+    if r.dry_run:
+        r.sh(f"apt-get install --no-install-recommends {names}")
+        return StepResult("packages", True, message=f"would install {names}, after checking it leaves the driver alone")
+    ok, out = r.sh("apt-get update", env=APT_ENV)
+    if not ok:
+        return StepResult("packages", False, message="apt-get update failed", detail=out)
+    # Not through sh(): its output is trimmed, and this needs every line.
+    simulation = subprocess.run(["apt-get", "install", "-s", "--no-install-recommends", *packages], check=False,
+                                capture_output=True, text=True, env={**os.environ, **APT_ENV, "LC_ALL": "C"})
+    if simulation.returncode != 0:
+        return StepResult("packages", False, message=f"apt can't install {names}", detail=simulation.stderr[-800:])
+    unsafe = unsafe_apt_plan(simulation.stdout)
+    if unsafe:
+        return StepResult("packages", False, message=f"not installing {names}, because apt "
+                          + "; ".join(unsafe[:6]) + ". Install them by hand")
+    ok, out = r.sh(f"apt-get install -y --no-install-recommends {names}", env=APT_ENV)
+    return StepResult("packages", ok, message=f"installed {names}" if ok else "apt-get install failed", detail=out)
+
+
+_NEW_IN_GLIBC = {"sinpi": (2, 41), "cospi": (2, 41), "rsqrt": (2, 42)}
+
+
+def adapt_cuda_headers(root: Path, libc: str | None = None) -> int:
+    """
+    CUDA 12 declares a few math functions that newer C libraries now declare too, and
+    the two disagree on `noexcept`, which stops every build. Correct llamactl's own
+    copy of the header; returns the number of lines changed.
+    """
+    try:
+        version = tuple(int(n) for n in (libc or os.confstr("CS_GNU_LIBC_VERSION") or "").split()[-1].split(".")[:2])
+    except (ValueError, IndexError, OSError):
+        return 0
+    names = "|".join(name for name, since in _NEW_IN_GLIBC.items() if version >= since)
+    header = root / "include/crt/math_functions.h"
+    if not names or not header.exists():
+        return 0
+    pattern = rf"^(extern __DEVICE_FUNCTIONS_DECL__ __device_builtin__ (?:double|float) +(?:{names})f?\((?:double|float) x\));"
+    text, count = re.subn(pattern, r"\1 noexcept(true);", header.read_text(errors="surrogateescape"), flags=re.M)
+    if count:
+        header.write_text(text, errors="surrogateescape")
+    return count
+
+
+def step_cuda(plan: InstallPlan, r: Runner) -> StepResult:
+    """NVIDIA's own compiler archives, checked and unpacked in a folder of their own."""
+    if not needs_build(plan):
+        return StepResult("cuda", True, True, "nothing to build")
+    toolkit = detect.detect_cuda_toolkit(plan.cuda_arches)
+    if toolkit.nvcc_path and toolkit.supports_gpus is not False:
+        plan.nvcc_path = toolkit.nvcc_path
+        return StepResult("cuda", True, True, f"using CUDA {toolkit.nvcc_version} at {toolkit.nvcc_path}")
+    target = Path(ENGINES_DIR) / f"cuda-{CUDA_VERSION}"
+    if r.dry_run:
+        r.log(f"[DRY] download CUDA {CUDA_VERSION} ({', '.join(CUDA_PARTS)}) into {target}")
+        plan.nvcc_path = str(target / "bin/nvcc")
+        return StepResult("cuda", True, message="would download the CUDA compiler")
+    platform = "linux-sbsa" if os.uname().machine == "aarch64" else "linux-x86_64"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=target.parent, prefix=".cuda-") as directory:
+        work = Path(directory)
+        fetch(f"{CUDA_REDIST}redistrib_{CUDA_VERSION}.json", work / "index.json")
+        index = json.loads((work / "index.json").read_text())
+        for part in CUDA_PARTS:
+            entry = index[part][platform]
+            r.log(f"  downloading {part} ({int(entry['size']) // 1024 ** 2} MB)")
+            archive = work / "part.tar.xz"
+            fetch(CUDA_REDIST + entry["relative_path"], archive)
+            if manage.sha256(archive) != entry["sha256"]:
+                return StepResult("cuda", False, message=f"{part} does not match NVIDIA's checksum")
+            ok, out = r.sh(f"mkdir -p {shlex.quote(directory)}/cuda && tar -xJf {shlex.quote(str(archive))} "
+                           f"-C {shlex.quote(directory)}/cuda --strip-components=1")
+            if not ok:
+                return StepResult("cuda", False, message=f"could not unpack {part}", detail=out)
+        adapt_cuda_headers(work / "cuda")
+        if target.exists():
+            shutil.rmtree(target)
+        (work / "cuda").chmod(0o755)
+        (work / "cuda/lib64").symlink_to("lib")      # where nvcc looks; the archives say lib
+        os.replace(work / "cuda", target)
+    plan.nvcc_path = str(target / "bin/nvcc")
+    if detect.nvcc_supports(plan.nvcc_path, plan.cuda_arches) is not True:
+        return StepResult("cuda", False, message=f"CUDA {CUDA_VERSION} can't build for architecture "
+                          + ", ".join(plan.cuda_arches))
+    return StepResult("cuda", True, message=f"CUDA {CUDA_VERSION} compiler ready in {target}")
+
+
+def _github(path: str):
+    request = urllib.request.Request(f"https://api.github.com/repos/{path}", headers={"User-Agent": "llamactl"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        return json.load(response)
+
+
+def resolve_engine_ref(ref: str) -> str:
+    if ref != "latest":
+        return ref
+    try:
+        tag = _github("ggml-org/llama.cpp/releases/latest").get("tag_name", "")
+        return tag if re.fullmatch(r"[A-Za-z0-9._-]+", tag) else FALLBACK_REF
+    except (OSError, ValueError):
+        return FALLBACK_REF
+
+
+def build_jobs() -> int:
+    """CUDA files need about 2 GB each to compile; leave the machine usable."""
+    ram = detect.detect_system().ram_available_mb or 4096
+    return max(1, min((os.cpu_count() or 2) - 1, ram // 2048))
+
+
+def build_engine(plan: InstallPlan, r: Runner) -> StepResult:
+    """Build one llama.cpp version in its own folder, test it, then make it current."""
+    ref = resolve_engine_ref(plan.engine_ref)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ref):
+        return StepResult("engine", False, message=f"not a valid llama.cpp version: {ref}")
+    arches = plan.cuda_arches or [plan.cuda_arch]
+    folder = Path(ENGINES_DIR) / f"{ref.replace('/', '-')}-cuda{'-'.join(arches)}"
+    server = folder / "build/bin/llama-server"
+    if not (folder / ".llamactl-ok").exists():
+        if folder.exists() and not r.dry_run:
+            shutil.rmtree(folder)            # left over from a build that did not finish
+        q = shlex.quote(str(folder))
+        commands = [f"git init -q {q}", f"git -C {q} fetch -q --depth 1 {LLAMA_CPP_REPO} {shlex.quote(ref)}",
+                    f"git -C {q} checkout -q FETCH_HEAD"]
+        commands += [f"nice -n 10 {c}" for c in cfg.render_build_commands(
+            arches, plan.nvcc_path, str(folder), plan.gcc_compat, build_jobs())]
+        for command in commands:
+            ok, out = r.sh(command)
+            if not ok:
+                return StepResult("engine", False, message=f"building llama.cpp {ref} failed", detail=out)
+    if not r.dry_run:
+        ok, out = r.sh(f"{shlex.quote(str(server))} --list-devices")
+        if not ok or "CUDA" not in out:
+            return StepResult("engine", False, message="the new llama-server starts but finds no GPU"
+                              if ok else "the new llama-server does not start", detail=out)
+        (folder / ".llamactl-ok").touch()
+        r.run.link(Path(ENGINES_DIR) / "current", folder.name)
+    else:
+        r.log(f"[DRY] test it, then point {ENGINES_DIR}/current at {folder.name}")
+    return StepResult("engine", True, message=f"llama.cpp {ref} ready at {server}")
+
+
+def step_engine(plan: InstallPlan, r: Runner) -> StepResult:
+    if not needs_build(plan):
+        return StepResult("engine", True, True, f"keeping {plan.server_bin}")
+    if not plan.server_bin.startswith(ENGINES_DIR):
+        return StepResult("engine", False, message=f"{plan.server_bin} is used by the config but does not exist")
+    return build_engine(plan, r)
+
+
+def fetch(url: str, dest: Path, timeout: int = 60) -> None:
+    request = urllib.request.Request(url, headers={"User-Agent": "llamactl"})
+    with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as out:
+        shutil.copyfileobj(response, out)
 
 
 def step_install_swap(plan: InstallPlan, r: Runner) -> StepResult:
-    if Path(plan.swap_bin).exists() and not r.dry_run:
-        return StepResult("llama-swap", ok=True, skipped=True,
-                          message="llama-swap binary already present")
-    url = None
-    if plan.swap_version == "latest":
-        url = _latest_swap_asset_url()
-    if not url:
-        # dry-run or resolution failed: show the intent, let user pin a version
-        r.log("[DRY] would resolve latest llama-swap linux_amd64 asset from GitHub API")
-        if r.dry_run:
-            return StepResult("llama-swap", ok=True,
-                              message="(dry-run) would download+extract llama-swap")
-        return StepResult("llama-swap", ok=False,
-                          message="could not resolve release asset; pin swap_version")
-    r.sh(f"mkdir -p {plan.swap_dir}")
-    tar = f"{plan.swap_dir}/llama-swap.tar.gz"
-    ok, out = r.sh(f"wget -O {tar} '{url}' && tar -xzf {tar} -C {plan.swap_dir}")
-    return StepResult("llama-swap", ok=ok,
-                      message="llama-swap installed" if ok else "download/extract failed",
-                      detail=out[-500:])
-
-
-def step_write_config(plan: InstallPlan, r: Runner) -> StepResult:
-    yaml = cfg.render_config_yaml(
-        plan.models, plan.server_bin, use_api_key=plan.use_api_key,
-    )
-    r.write_file(plan.config_path, yaml, backup=True)
-    return StepResult("config", ok=True, message=f"config.yaml ({len(plan.models)} models)")
-
-
-def step_write_env(plan: InstallPlan, r: Runner) -> StepResult:
-    if not plan.use_api_key:
-        return StepResult("env-key", ok=True, skipped=True, message="api key disabled")
-    if not plan.api_key:
-        plan.api_key = cfg.gen_api_key()
-        r.log(f"  generated API key: {plan.api_key[:12]}… (full key saved to env file)")
-    r.write_file(plan.env_file, cfg.render_env_file(plan.api_key), mode=0o600, backup=True)
-    return StepResult("env-key", ok=True, message="env file written (600)")
-
-
-def step_write_units(plan: InstallPlan, r: Runner) -> StepResult:
-    unit = cfg.render_llamaswap_unit(
-        plan.swap_bin, plan.config_path, plan.env_file if plan.use_api_key else None,
-        listen=plan.listen, user=plan.user,
-    )
-    r.write_file(plan.swap_unit, unit, backup=True)
-
-    # idle-cleanup script + service + timer
-    r.write_file(plan.cleanup_script, cfg.render_cleanup_script(
-                     plan.swap_url, use_api_key=plan.use_api_key),
-                 mode=0o755, backup=True)
-    r.write_file(plan.cleanup_service, cfg.render_cleanup_service(
-                     plan.cleanup_script, plan.env_file if plan.use_api_key else None),
-                 backup=True)
-    r.write_file(plan.cleanup_timer, cfg.render_cleanup_timer(plan.cleanup_minutes),
-                 backup=True)
-    return StepResult("units", ok=True, message="systemd units + cleanup timer written")
-
-
-def step_enable_services(plan: InstallPlan, r: Runner) -> StepResult:
-    ok1, _ = r.sh("sudo systemctl daemon-reload")
-    ok2, o2 = r.sh("sudo systemctl enable --now llama-swap")
-    ok3, o3 = r.sh("sudo systemctl enable --now llamactl-idle-cleanup.timer")
-    ok = ok1 and ok2 and ok3
-    return StepResult("services", ok=ok,
-                      message="services enabled" if ok else "systemctl failed",
-                      detail=(o2 + o3)[-500:])
-
-
-def step_verify_auth(plan: InstallPlan, r: Runner) -> StepResult:
-    """The 401/200 gate. In dry-run, describe; else actually curl."""
+    if Path(plan.swap_bin).exists():
+        return StepResult("llama-swap", True, True, f"keeping {plan.swap_bin}")
     if r.dry_run:
-        r.log(f"[DRY] would GET {plan.swap_url}/v1/models with & without key (expect 401 then 200)")
-        return StepResult("verify", ok=True, message="(dry-run) auth check skipped")
+        r.log(f"[DRY] download the newest llama-swap, check its checksum, install it as {plan.swap_bin}")
+        return StepResult("llama-swap", True, message="would install llama-swap")
+    suffix = "_linux_arm64.tar.gz" if os.uname().machine == "aarch64" else "_linux_amd64.tar.gz"
+    try:
+        release = _github("mostlygeek/llama-swap/releases/latest")
+        assets = {a["name"]: a["browser_download_url"] for a in release["assets"]}
+        archive = next(name for name in assets if name.endswith(suffix))
+        sums = next(name for name in assets if name.endswith("checksums.txt"))
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            fetch(assets[archive], work / "swap.tar.gz")
+            fetch(assets[sums], work / "sums.txt")
+            expected = dict(reversed(line.split()) for line in (work / "sums.txt").read_text().splitlines()
+                            if len(line.split()) == 2)
+            if hashlib.sha256((work / "swap.tar.gz").read_bytes()).hexdigest() != expected.get(archive):
+                return StepResult("llama-swap", False, message=f"{archive} does not match its published checksum")
+            with tarfile.open(work / "swap.tar.gz") as tar:
+                member = tar.extractfile("llama-swap")
+                if member is None:
+                    raise ValueError("no llama-swap in the download")
+                (work / "llama-swap").write_bytes(member.read())
+            Path(plan.swap_bin).parent.mkdir(parents=True, exist_ok=True)
+            temp = Path(plan.swap_bin).with_name(".llama-swap.new")
+            shutil.copyfile(work / "llama-swap", temp)
+            temp.chmod(0o755)
+            os.replace(temp, plan.swap_bin)
+    except (OSError, ValueError, KeyError, StopIteration, tarfile.TarError) as error:
+        return StepResult("llama-swap", False, message=f"could not install llama-swap: {error or type(error).__name__}")
+    return StepResult("llama-swap", True, message=f"llama-swap {release.get('tag_name')} installed (checksum verified)")
+
+
+def step_key(plan: InstallPlan, r: Runner) -> StepResult:
     if not plan.use_api_key:
-        # just confirm it serves
-        ok, out = r.sh(f"curl -s -o /dev/null -w '%{{http_code}}' {plan.swap_url}/v1/models")
-        return StepResult("verify", ok=("200" in out), message=f"no-auth serve check: {out}")
-    # give the service a moment to come up
-    time.sleep(2)
-    _, no_key = r.sh(f"curl -s -o /dev/null -w '%{{http_code}}' {plan.swap_url}/v1/models")
-    _, with_key = r.sh(
-        f"curl -s -o /dev/null -w '%{{http_code}}' {plan.swap_url}/v1/models "
-        f"-H 'Authorization: Bearer {plan.api_key}'"
-    )
-    ok = ("401" in no_key) and ("200" in with_key)
-    return StepResult("verify", ok=ok,
-                      message=f"auth: no-key={no_key.strip()} with-key={with_key.strip()} "
-                              + ("(PASS)" if ok else "(FAIL)"))
+        return StepResult("api-key", True, True, "no API key in use")
+    if Path(plan.env_file).exists():
+        return StepResult("api-key", True, True, f"keeping the key in {plan.env_file}")
+    if plan.adopted:
+        return StepResult("api-key", True, True, "the existing config handles its own key")
+    r.write(plan.env_file, cfg.render_env_file(cfg.gen_api_key()), 0o600)
+    return StepResult("api-key", True, message=f"new API key saved in {plan.env_file} (readable by root only)")
 
 
-def _gpu_vram(det: detect.Detected, gpu_index: int) -> int | None:
-    return next((gpu.vram_mb for gpu in det.gpus if gpu.index == gpu_index), None)
+def step_config(plan: InstallPlan, r: Runner) -> StepResult:
+    if Path(plan.config_path).exists():
+        return StepResult("config", True, True, f"keeping {plan.config_path}")
+    text = cfg.render_config_yaml(plan.models, plan.server_bin, plan.use_api_key,
+                                  features=cfg.server_features(plan.server_bin))
+    if not r.dry_run:
+        problem = swapconfig.validate(text, plan.swap_bin, plan.env_file)
+        if problem:
+            return StepResult("config", False, message=f"generated config is invalid: {problem}")
+    r.write(plan.config_path, text)
+    if not r.dry_run:
+        Path(plan.models_dir).mkdir(parents=True, exist_ok=True)
+    return StepResult("config", True, message=f"config created with {len(plan.models)} model(s)")
 
 
-def step_write_concurrency_units(
-    plan: InstallPlan, det: detect.Detected, r: Runner,
-) -> StepResult:
+def _start(units: list[str], r: Runner) -> tuple[bool, str]:
+    ok, detail = r.sh("systemctl daemon-reload")
+    for unit in units:
+        if not r.dry_run:
+            r.run.unit(unit)
+        good, out = r.sh(f"systemctl enable --now {shlex.quote(unit)}")
+        ok, detail = ok and good, detail + out
+    return ok, detail
+
+
+def step_service(plan: InstallPlan, r: Runner) -> StepResult:
+    path = Path(SYSTEMD_DIR, plan.swap_unit)
+    if plan.adopted or path.exists():
+        return StepResult("service", True, True, f"keeping {plan.swap_unit}; it is not restarted")
+    r.write(str(path), cfg.render_llamaswap_unit(
+        plan.swap_bin, plan.config_path, plan.env_file if plan.use_api_key else None, plan.listen, plan.user))
+    ok, detail = _start([plan.swap_unit], r)
+    return StepResult("service", ok, message="llama-swap service started" if ok else "llama-swap did not start",
+                      detail=detail)
+
+
+def step_cleanup(plan: InstallPlan, r: Runner) -> StepResult:
+    if not plan.idle_cleanup:
+        return StepResult("idle-cleanup", True, True, "not requested; each model's ttl unloads it when idle")
+    script = "/usr/local/bin/llamactl-idle-cleanup.sh"
+    r.write(script, cfg.render_cleanup_script(plan.swap_url, plan.use_api_key), 0o755)
+    r.write(f"{SYSTEMD_DIR}/llamactl-idle-cleanup.service",
+            cfg.render_cleanup_service(script, plan.env_file if plan.use_api_key else None))
+    r.write(f"{SYSTEMD_DIR}/llamactl-idle-cleanup.timer", cfg.render_cleanup_timer(plan.cleanup_minutes))
+    ok, detail = _start(["llamactl-idle-cleanup.timer"], r)
+    return StepResult("idle-cleanup", ok, message="idle cleanup timer started", detail=detail)
+
+
+def step_instances(plan: InstallPlan, r: Runner) -> StepResult:
+    if plan.use_api_key and not Path(plan.server_env_file).exists():
+        key = swapconfig.read_env_file(plan.env_file).get("LLAMA_SWAP_API_KEY") or cfg.gen_api_key()
+        r.write(plan.server_env_file, cfg.render_env_file(key, "LLAMA_API_KEY"), 0o600)
+    features = cfg.server_features(plan.server_bin)
+    changed = []                             # running units that need a restart
     for instance in plan.instances:
-        path = f"/etc/systemd/system/{instance.unit_name}"
-        unit = cfg.render_concurrency_unit(
-            instance, plan.server_bin, plan.env_file, user=plan.user,
-            gpu_vram_mb=_gpu_vram(det, instance.gpu_index),
-            use_api_key=plan.use_api_key,
-        )
-        r.write_file(path, unit, backup=True)
-    return StepResult(
-        "concurrency-units", ok=True,
-        message=f"wrote {len(plan.instances)} pinned llama-server units",
-    )
+        path = Path(SYSTEMD_DIR, instance.unit_name)
+        text = cfg.render_concurrency_unit(instance, plan.server_bin, plan.server_env_file, plan.user,
+                                           instance.gpu_vram_mb, plan.use_api_key, features)
+        if path.exists() and path.read_text() == text:
+            continue
+        if path.exists():
+            changed.append(instance.unit_name)
+        r.write(str(path), text)
+    ok, detail = _start([i.unit_name for i in plan.instances], r)
+    for unit in changed:                     # enable --now leaves a running unit on its old command
+        good, out = r.sh(f"systemctl restart {shlex.quote(unit)}")
+        ok, detail = ok and good, detail + out
+    return StepResult("instances", ok, message=f"{len(plan.instances)} llama-server instance(s) started"
+                      if ok else "an instance did not start", detail=detail)
 
 
-def step_enable_concurrency(plan: InstallPlan, r: Runner) -> StepResult:
-    ok, detail = r.sh("sudo systemctl daemon-reload")
-    for instance in plan.instances:
-        enabled, output = r.sh(f"sudo systemctl enable --now {instance.unit_name}")
-        ok = ok and enabled
-        detail += output
-    return StepResult(
-        "concurrency-services", ok=ok,
-        message="concurrency instances enabled" if ok else "systemctl failed",
-        detail=detail[-800:],
-    )
+def http_status(url: str, key: str = "", timeout: int = 5) -> int:
+    request = urllib.request.Request(url, headers={"Authorization": f"Bearer {key}"} if key else {})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+    except (OSError, ValueError):
+        return 0
 
 
-def step_verify_concurrency(plan: InstallPlan, r: Runner) -> StepResult:
+def wait_for(url: str, key: str, seconds: int) -> int:
+    deadline = time.monotonic() + seconds
+    while True:
+        status = http_status(url, key)
+        if status == 200 or time.monotonic() > deadline:
+            return status
+        time.sleep(1)
+
+
+def api_key(plan: InstallPlan) -> str:
+    if plan.mode == cfg.DeploymentMode.CONCURRENCY:
+        return swapconfig.read_env_file(plan.server_env_file).get("LLAMA_API_KEY", "")
+    return swapconfig.read_env_file(plan.env_file).get("LLAMA_SWAP_API_KEY", "")
+
+
+def step_verify(plan: InstallPlan, r: Runner) -> StepResult:
     if r.dry_run:
-        for instance in plan.instances:
-            r.log(f"[DRY] would GET {instance.base_url}/health with Bearer auth (expect 200)")
-        return StepResult("concurrency-verify", ok=True,
-                          message="(dry-run) instance health checks skipped")
-    time.sleep(2)
-    failures: list[str] = []
-    statuses: list[str] = []
-    for instance in plan.instances:
-        auth = (f" -H 'Authorization: Bearer {plan.api_key}'"
-                if plan.use_api_key else "")
-        _, output = r.sh(
-            f"curl -s -o /dev/null -w '%{{http_code}}'{auth} "
-            f"{instance.base_url}/health"
-        )
-        status = output.strip()
-        statuses.append(f"gpu{instance.gpu_index}:{status}")
-        if "200" not in status:
-            failures.append(f"gpu{instance.gpu_index}")
-    return StepResult(
-        "concurrency-verify", ok=not failures,
-        message="health: " + " ".join(statuses),
-    )
+        return StepResult("verify", True, True, "would check that it answers, and only with the key")
+    if plan.adopted and not detect.port_in_use(plan.port):
+        return StepResult("verify", True, True, f"{plan.swap_unit} is stopped; left that way")
+    key = api_key(plan)
+    if plan.mode == cfg.DeploymentMode.CONCURRENCY:
+        # /health needs no key, and answers 200 once the model is loaded
+        status = {i.unit_name: wait_for(f"{i.base_url}/health", key, 600) for i in plan.instances}
+        bad = [name for name, code in status.items() if code != 200]
+        return StepResult("verify", not bad, message="all instances answer" if not bad
+                          else f"not answering: {', '.join(bad)} (see: journalctl -u {bad[0]} -n 50)")
+    url = f"{plan.swap_url}/v1/models"
+    status = wait_for(url, key, 30)
+    if status != 200:
+        if plan.adopted and status in (401, 403):
+            return StepResult("verify", True, message="llama-swap answers, but llamactl doesn't know its API key; "
+                              f"it looks for LLAMA_SWAP_API_KEY in {plan.env_file}")
+        return StepResult("verify", False, message=f"llama-swap is not answering on {plan.swap_url} "
+                          f"(HTTP {status}; see: journalctl -u {plan.swap_unit} -n 50)")
+    if plan.use_api_key and http_status(url) == 200:
+        return StepResult("verify", False, message="llama-swap answers without the API key")
+    return StepResult("verify", True, message=f"llama-swap answers on {plan.swap_url}"
+                      + (" and requires the key" if plan.use_api_key else ""))
 
 
-# ----------------------------------------------------------------------------
-# Orchestration
-# ----------------------------------------------------------------------------
-INSTALL_STEPS = [
-    ("Check prerequisites", step_check_prereqs, True),   # needs detection
-    ("Install build deps",  step_apt_deps, False),
-    ("Build llama.cpp",     step_build_llamacpp, False),
-    ("Install llama-swap",  step_install_swap, False),
-    ("Write config.yaml",   step_write_config, False),
-    ("Write env/API key",   step_write_env, False),
-    ("Write systemd units", step_write_units, False),
-    ("Enable services",     step_enable_services, False),
-    ("Verify auth (401/200)", step_verify_auth, False),
+def step_settings(plan: InstallPlan, r: Runner) -> StepResult:
+    path, text = state.ETC / "settings.json", settings_text(plan)
+    if path.exists() and path.read_text() == text:
+        return StepResult("settings", True, True, "unchanged")
+    r.write(str(path), text)
+    return StepResult("settings", True, message=f"settings in {path}")
+
+
+SWAP_STEPS = [
+    ("Packages", step_packages), ("CUDA", step_cuda), ("llama.cpp", step_engine), ("llama-swap", step_install_swap),
+    ("API key", step_key), ("Config", step_config), ("Service", step_service),
+    ("Idle cleanup", step_cleanup), ("Settings", step_settings), ("Verify", step_verify),
 ]
-
 CONCURRENCY_STEPS = [
-    ("Check prerequisites", step_check_prereqs, True),
-    ("Install build deps", step_apt_deps, False),
-    ("Build llama.cpp", step_build_llamacpp, False),
-    ("Write env/API key", step_write_env, False),
-    ("Write concurrency units", step_write_concurrency_units, True),
-    ("Enable concurrency services", step_enable_concurrency, False),
-    ("Verify instance health", step_verify_concurrency, False),
+    ("Packages", step_packages), ("CUDA", step_cuda), ("llama.cpp", step_engine), ("Instances", step_instances),
+    ("Settings", step_settings), ("Verify", step_verify),
 ]
 
 
-def run_install(plan: InstallPlan, det: detect.Detected | None = None,
-                dry_run: bool = True, log: Callable[[str], None] | None = None,
-                stop_on_error: bool = True) -> list[StepResult]:
-    r = Runner(dry_run=dry_run, log=log)
-    if det is None:
-        det = detect.detect_all()
-    if plan.mode == cfg.DeploymentMode.CONCURRENCY and not plan.cuda_arches:
-        plan.cuda_arches = list(dict.fromkeys(
-            gpu.cuda_arch for gpu in det.gpus if gpu.cuda_arch
-        ))
-    steps = CONCURRENCY_STEPS if plan.mode == cfg.DeploymentMode.CONCURRENCY else INSTALL_STEPS
-    results: list[StepResult] = []
-    for label, fn, needs_det in steps:
+def report_checks(c: Checks, log: Callable[[str], None]) -> None:
+    for label, items in (("ok", c.notes), ("WARNING", c.warnings), ("PROBLEM", c.problems)):
+        for item in items:
+            log(f"  [{label}] {item}")
+
+
+def run_install(plan: InstallPlan, det: detect.Detected | None = None, dry_run: bool = True,
+                log: Callable[[str], None] | None = None) -> list[StepResult]:
+    det = det or detect.detect_all()
+    if not dry_run and os.geteuid() != 0:
+        (log or print)("Run this with sudo: it installs services.")
+        return [StepResult("root", False, message="not running as root")]
+    r = Runner(dry_run, log, f"install ({plan.mode.value})")
+    r.log("=== Checks ===")
+    checks = check(plan, det)
+    report_checks(checks, r.log)
+    if checks.problems:
+        r.log("Nothing was changed. Fix the problems above and run it again."
+              if not dry_run else "A real install would stop here, before changing anything.")
+        return [StepResult("checks", False, message="; ".join(checks.problems))]
+    results = [StepResult("checks", True, message="ok")]
+    for label, step in CONCURRENCY_STEPS if plan.mode == cfg.DeploymentMode.CONCURRENCY else SWAP_STEPS:
         r.log(f"\n=== {label} ===")
-        res = fn(plan, det, r) if needs_det else fn(plan, r)
-        results.append(res)
-        status = "SKIP" if res.skipped else ("OK" if res.ok else "FAIL")
-        r.log(f"  [{status}] {res.message}")
-        if not res.ok and stop_on_error and not res.skipped:
-            r.log("  stopping (stop_on_error). Fix and re-run — installer is idempotent.")
+        try:
+            result = step(plan, r)
+        except (OSError, ValueError, KeyError) as error:
+            result = StepResult(label, False, message=str(error) or type(error).__name__)
+        results.append(result)
+        label = 'keep' if result.skipped else 'FAILED' if not result.ok else 'plan' if dry_run else 'ok'
+        r.log(f"  [{label}] {result.message}")
+        if not result.ok:
+            if result.detail:
+                r.log("\n".join("    " + line for line in result.detail.splitlines()[-15:]))
+            r.log("Stopped. Run it again after fixing this, or undo this run with: sudo llamactl rollback")
             break
+    if r.logfile:
+        r.log(f"\nFull log: {r.logfile}")
     return results

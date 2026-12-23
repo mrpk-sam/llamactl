@@ -1,28 +1,24 @@
 """
-Config generation for llamactl.
+Config generation for llamactl: model flags, systemd units and build commands.
 
-This module is the distilled knowledge from a long, painful bring-up:
-  - build flags for llama.cpp (CUDA arch, OpenSSL for -hf over https, gcc compat)
-  - llama-swap config.yaml with apiKeys via env-macro (secret out of the file)
-  - per-model stanzas with the right flags per model *type*:
-      * dense small (fits VRAM)          -> plain -ngl 99
-      * MoE (gpt-oss, qwen3-a3b)         -> --n-cpu-moe N + --no-mmap
-      * gemma family                      -> --jinja + google sampling
-      * reasoning/instruct                -> --jinja when needed
-      * KV cache quant (q8_0) for headroom on everything with -fa
-  - systemd units (llama-swap + idle-VRAM-cleanup timer) with EnvironmentFile
-  - the /health check path lesson lives in the docs/export, not here
+Nothing here changes the system; it only produces strings and small objects, so
+it can be tested anywhere. installer.py and manage.py do the writing.
 
-Nothing here touches the system. It only produces strings/dicts. The installer
-module (separate) is what actually writes files and runs commands, so this is
-fully unit-testable and safe to run anywhere.
+Model settings come from the GGUF file's own metadata when the file is readable
+(is it a mixture of experts, how many layers, what context it was trained for),
+and from the file name only when it is not.
 """
 from __future__ import annotations
 
+import math
+import re
 import secrets
+import shlex
+import subprocess
 from dataclasses import dataclass, field, replace
 from enum import Enum
-from pathlib import Path
+
+from . import gguf
 
 
 # ----------------------------------------------------------------------------
@@ -45,6 +41,40 @@ DEFAULT_CTX = 16384
 GOOGLE_GEMMA_SAMPLING = ["--temp", "1.0", "--top-p", "0.95", "--top-k", "64"]
 
 
+@dataclass(frozen=True)
+class ServerFeatures:
+    """
+    Which spellings this llama-server accepts. Flags do get removed: --no-mmap
+    became --load-mode none, and passing the old one stops the server from starting.
+    """
+    load_mode: bool = True
+    no_mmap: bool = False
+    fit: bool = True
+    ngram_mod: bool = True
+    n_cpu_moe: bool = True
+
+    @classmethod
+    def from_help(cls, text: str) -> "ServerFeatures":
+        return cls(
+            load_mode="--load-mode" in text,
+            no_mmap="--no-mmap" in text,
+            fit=bool(re.search(r"--fit\b", text)),
+            ngram_mod="ngram-mod" in text,
+            n_cpu_moe="--n-cpu-moe" in text,
+        )
+
+
+def server_features(server_bin: str) -> ServerFeatures:
+    """Ask the binary; assume a current llama.cpp if it can't be run yet."""
+    try:
+        out = subprocess.run([server_bin, "--help"], capture_output=True, text=True,
+                             timeout=30, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return ServerFeatures()
+    text = out.stdout + out.stderr
+    return ServerFeatures.from_help(text) if "--ctx-size" in text else ServerFeatures()
+
+
 @dataclass
 class ModelSpec:
     """One model entry the user wants served."""
@@ -52,39 +82,68 @@ class ModelSpec:
     path: str                         # local GGUF path (we always pin local, never bare -hf)
     mtype: ModelType = ModelType.DENSE
     ctx: int = DEFAULT_CTX
-    ngl: int = 99                     # gpu layers; 99 = all
-    n_cpu_moe: int | None = None      # MoE expert offload count
-    no_mmap: bool = False             # load fully into RAM (MoE/large dense)
+    ngl: int | None = 99              # gpu layers; 99 = all, None = let llama.cpp fit it
+    n_cpu_moe: int | None = None      # MoE layers whose experts stay in RAM
+    in_ram: bool = False              # load fully into RAM instead of mapping the file
     jinja: bool = False               # chat template (gemma, tool-callers)
     flash_attn: bool = True           # -fa on
     kv_quant: bool = True             # q8_0 K/V cache for headroom
+    speculative: bool = False         # draft from repeated text (ngram-mod); no extra VRAM
+    mmproj: str | None = None         # vision projector GGUF
+    gpu: int | None = None            # pin to one GPU; None = every GPU
     extra_flags: list[str] = field(default_factory=list)
     ttl: int = 600                    # idle unload seconds; 0 = never
     health_timeout: int = 120         # healthCheckTimeout; big models need more
 
-    def build_cmd(self, server_bin: str) -> str:
-        """Produce the multi-line `cmd:` block body for this model."""
-        parts: list[str] = [
-            server_bin,
-            f"-m {self.path}",
-            "--host 127.0.0.1 --port ${PORT}",
-            f"-ngl {self.ngl} -c {self.ctx}",
-        ]
-        if self.n_cpu_moe is not None:
-            parts.append(f"--n-cpu-moe {self.n_cpu_moe}")
-        if self.no_mmap:
-            parts.append("--no-mmap")
+    def flag_lines(self, features: ServerFeatures | None = None) -> list[str]:
+        """The model's flags, one line per group, already shell-quoted."""
+        features = features or ServerFeatures()
+        layers = f"-ngl {self.ngl} " if self.ngl is not None else ""
+        lines = [f"{layers}-c {self.ctx}"]
+        if self.mmproj:
+            lines.insert(0, f"--mmproj {shlex.quote(self.mmproj)}")
+        if self.n_cpu_moe:
+            lines.append(f"--n-cpu-moe {self.n_cpu_moe}")
+        if self.in_ram:
+            if features.load_mode:
+                lines.append("--load-mode none")
+            elif features.no_mmap:
+                lines.append("--no-mmap")
+        misc = []
         if self.jinja:
-            parts.append("--jinja")
+            misc.append("--jinja")
         if self.flash_attn:
-            parts.append("-fa on")
+            misc.append("-fa on")
+        if misc:
+            lines.append(" ".join(misc))
         if self.kv_quant:
-            parts.append("--cache-type-k q8_0 --cache-type-v q8_0")
+            lines.append("--cache-type-k q8_0 --cache-type-v q8_0")
+        if self.speculative and features.ngram_mod:
+            lines.append("--spec-type ngram-mod")
         if self.mtype == ModelType.GEMMA:
-            parts.append(" ".join(GOOGLE_GEMMA_SAMPLING))
+            lines.append(" ".join(GOOGLE_GEMMA_SAMPLING))
         if self.extra_flags:
-            parts.append(" ".join(self.extra_flags))
-        return " ".join(parts)
+            lines.append(" ".join(self.extra_flags))
+        return lines
+
+    def build_cmd(self, server_bin: str, features: ServerFeatures | None = None) -> str:
+        """The `cmd:` body for llama-swap, one group of flags per line."""
+        return "\n".join([
+            shlex.quote(server_bin),
+            f"-m {shlex.quote(self.path)}",
+            "--host 127.0.0.1 --port ${PORT}",
+            *self.flag_lines(features),
+        ])
+
+    def stanza(self, server_bin: str, features: ServerFeatures | None = None) -> dict:
+        """This model as a llama-swap config entry."""
+        entry: dict = {"cmd": self.build_cmd(server_bin, features) + "\n"}
+        if self.gpu is not None:
+            entry["env"] = [f"CUDA_VISIBLE_DEVICES={self.gpu}", "CUDA_DEVICE_ORDER=PCI_BUS_ID"]
+        entry["ttl"] = self.ttl
+        if self.health_timeout and self.health_timeout != 120:
+            entry["healthCheckTimeout"] = self.health_timeout
+        return entry
 
 
 @dataclass
@@ -111,11 +170,39 @@ class ConcurrencyInstance:
                            headroom_mb: int = 1024) -> int | None:
         if self.n_cpu_moe is not None:
             return self.n_cpu_moe
+        if self.model.n_cpu_moe is not None:
+            return self.model.n_cpu_moe
         gpu_vram_mb = gpu_vram_mb or self.gpu_vram_mb
         if (self.model.mtype == ModelType.MOE and self.estimated_model_mb
                 and gpu_vram_mb and self.estimated_model_mb > gpu_vram_mb - headroom_mb):
-            return suggest_n_cpu_moe(None, gpu_vram_mb)
+            return estimate_n_cpu_moe(self.estimated_model_mb, None, gpu_vram_mb - headroom_mb)
         return None
+
+
+def instance_to_dict(instance: ConcurrencyInstance) -> dict:
+    return {"gpu": instance.gpu_index, "port": instance.port, "name": instance.name,
+            "path": instance.model.path, "ctx": instance.model.ctx, "n_cpu_moe": instance.n_cpu_moe}
+
+
+def instance_from_dict(data: dict) -> ConcurrencyInstance:
+    return make_instance(int(data["gpu"]), int(data["port"]), str(data["name"]), str(data["path"]),
+                         int(data.get("ctx") or DEFAULT_CTX), data.get("n_cpu_moe"))
+
+
+def make_instance(gpu: int, port: int, name: str, path: str, ctx: int = DEFAULT_CTX,
+                  n_cpu_moe: int | None = None) -> ConcurrencyInstance:
+    model = ModelSpec(name=name, path=path, mtype=guess_model_type(path), ctx=ctx)
+    size = None
+    try:
+        info = gguf.model_info(path)
+        size = math.ceil(info.file_bytes / 1024 / 1024)
+        if model.mtype != ModelType.GEMMA:
+            model.mtype = ModelType.MOE if info.is_moe else ModelType.DENSE
+        model.ctx = min(ctx, info.context_length or ctx)
+    except (OSError, ValueError):
+        pass
+    apply_concurrency_model_defaults(model)
+    return ConcurrencyInstance(name, model, gpu, port, n_cpu_moe, size)
 
 
 def validate_concurrency_instances(instances: list[ConcurrencyInstance]) -> list[str]:
@@ -141,42 +228,77 @@ def guess_model_type(name_or_path: str) -> ModelType:
     if "gemma" in s:
         return ModelType.GEMMA
     # common MoE signatures
-    if any(tok in s for tok in ["a3b", "a4b", "moe", "gpt-oss", "-a3", "mixtral", "qwen3.6-35b"]):
+    if any(tok in s for tok in ["a3b", "a4b", "moe", "gpt-oss", "-a3", "mixtral"]):
         return ModelType.MOE
     return ModelType.DENSE
 
 
-def suggest_n_cpu_moe(total_params_b: float | None, vram_mb: int | None) -> int:
-    """
-    Rough starting point for --n-cpu-moe based on how much bigger the model is
-    than the card. These are *starting* values; the TUI's tuner refines against
-    live nvidia-smi (the same binary-search we did by hand: gpt-oss=8, 35B=24).
-    """
-    if not total_params_b or not vram_mb:
-        return 16
-    vram_gb = vram_mb / 1024
-    if vram_gb >= 24:
-        return 0
-    if total_params_b <= 21:      # ~gpt-oss-20b class
-        return 8 if vram_gb <= 12 else 4
-    if total_params_b <= 36:      # ~35B-A3B class
-        return 24 if vram_gb <= 12 else 12
-    return 32
+HEADROOM_MB = 1024        # left free on each GPU
+COMPUTE_MB = 600          # compute buffers, roughly
+UNKNOWN_MOE_LAYERS = 48
 
 
-def apply_type_defaults(spec: ModelSpec, vram_mb: int | None = None) -> ModelSpec:
-    """Fill in flags appropriate to the model type. Non-destructive of explicit values."""
-    if spec.mtype in (ModelType.MOE,):
-        if spec.n_cpu_moe is None:
-            spec.n_cpu_moe = suggest_n_cpu_moe(None, vram_mb)
-        spec.no_mmap = True          # experts served from RAM, not mmap'd from disk
-        spec.jinja = True            # MoE chat models we use are all tool/jinja
-        spec.health_timeout = 300    # slow first load with --no-mmap
-    elif spec.mtype == ModelType.GEMMA:
+def estimate_kv_mb(info: gguf.ModelInfo, ctx: int, kv_quant: bool = True) -> int:
+    """Size of the attention cache for this context."""
+    if not info.layers or not info.embedding or not info.heads:
+        return max(512, ctx // 16)
+    head_size = info.key_length or info.embedding // info.heads
+    values = 2 * info.layers * ctx * head_size * (info.kv_heads or info.heads)
+    return math.ceil(values * (1.0625 if kv_quant else 2) / 1024 / 1024)
+
+
+def estimate_n_cpu_moe(need_mb: int, layers: int | None, budget_mb: int) -> int | None:
+    """
+    How many layers must keep their experts in RAM for the rest to fit. A starting
+    point: `llamactl tune` finds the exact number by loading the model.
+    """
+    if need_mb <= budget_mb:
+        return None
+    layers = layers or UNKNOWN_MOE_LAYERS
+    experts_per_layer = max(1.0, need_mb * 0.85 / layers)
+    return min(layers, math.ceil((need_mb - budget_mb) / experts_per_layer))
+
+
+def apply_type_defaults(spec: ModelSpec, vram_mb: int | None = None, gpus: int = 1,
+                        info: gguf.ModelInfo | None = None) -> ModelSpec:
+    """
+    Fill in settings for this model on this much VRAM (the total of `gpus` cards).
+    Values the user already chose are kept.
+    """
+    if spec.mtype == ModelType.GEMMA:
         spec.jinja = True
-    elif spec.mtype == ModelType.DENSE_LARGE:
-        spec.no_mmap = True
-        spec.health_timeout = 300
+    if info is None:
+        try:
+            info = gguf.model_info(spec.path)
+        except (OSError, ValueError):
+            info = None
+    if info:
+        if info.is_moe and spec.mtype != ModelType.GEMMA:
+            spec.mtype = ModelType.MOE
+        elif not info.is_moe and spec.mtype == ModelType.MOE:
+            spec.mtype = ModelType.DENSE
+        if info.context_length:
+            spec.ctx = min(spec.ctx, info.context_length)
+    moe = info.is_moe if info else spec.mtype == ModelType.MOE
+    if moe:
+        spec.jinja = True
+    if vram_mb and info:
+        need = (info.file_bytes // (1024 * 1024) + COMPUTE_MB * gpus
+                + estimate_kv_mb(info, spec.ctx, spec.kv_quant))
+        budget = vram_mb - HEADROOM_MB * gpus
+        if need > budget:
+            spec.health_timeout = max(spec.health_timeout, 300)
+            if moe:
+                if spec.n_cpu_moe is None:
+                    spec.n_cpu_moe = estimate_n_cpu_moe(need, info.layers, budget)
+            else:
+                spec.mtype = ModelType.DENSE_LARGE if spec.mtype == ModelType.DENSE else spec.mtype
+                spec.ngl = None      # llama.cpp fits as many layers as it can
+    elif moe and spec.n_cpu_moe is None:
+        spec.n_cpu_moe = 16          # nothing to measure; tune it
+    if spec.n_cpu_moe:
+        spec.in_ram = True           # experts are read from RAM, not paged from disk
+        spec.health_timeout = max(spec.health_timeout, 300)
     return spec
 
 
@@ -200,53 +322,27 @@ def render_config_yaml(
     server_bin: str,
     use_api_key: bool = True,
     api_key_env_var: str = "LLAMA_SWAP_API_KEY",
+    features: ServerFeatures | None = None,
 ) -> str:
-    """
-    Render the full config.yaml. Secret stays out of the file via ${env.VAR}.
-    """
-    lines: list[str] = []
+    """A new config.yaml. The key stays out of the file, via ${env.VAR}."""
+    lines = ["# Created by llamactl. Edit freely; llamactl keeps your changes and comments.",
+             "healthCheckTimeout: 300", ""]
     if use_api_key:
-        lines.append("apiKeys:")
-        lines.append(f'  - "${{env.{api_key_env_var}}}"')
-        lines.append("")
-    lines.append("models:")
+        lines += ["apiKeys:", f'  - "${{env.{api_key_env_var}}}"', ""]
+    lines.append("models:" if models else "models: {}")
     for m in models:
+        entry = m.stanza(server_bin, features)
         lines.append(f'  "{m.name}":')
         lines.append("    cmd: |")
-        # indent the command body under the pipe
-        cmd = m.build_cmd(server_bin)
-        # keep it as a single logical line; llama-swap accepts the folded form
-        for chunk in _wrap_cmd(cmd):
-            lines.append(f"      {chunk}")
+        lines += [f"      {line}" for line in entry["cmd"].splitlines()]
+        if "env" in entry:
+            lines.append("    env:")
+            lines += [f'      - "{item}"' for item in entry["env"]]
         lines.append(f"    ttl: {m.ttl}")
-        if m.health_timeout and m.health_timeout != 120:
+        if "healthCheckTimeout" in entry:
             lines.append(f"    healthCheckTimeout: {m.health_timeout}")
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
-
-
-def _wrap_cmd(cmd: str) -> list[str]:
-    """
-    Split the long cmd string into readable lines at flag boundaries, so the
-    generated YAML looks like the hand-written stanzas rather than one huge line.
-    Purely cosmetic; llama-swap joins them.
-    """
-    tokens = cmd.split()
-    lines: list[str] = []
-    cur: list[str] = []
-    # start a new line before each of these flags for readability
-    breakers = {"-m", "--host", "-ngl", "--n-cpu-moe", "--no-mmap", "--jinja",
-                "-fa", "--cache-type-k", "--temp"}
-    for tok in tokens:
-        if tok in breakers and cur and tok != "-fa":
-            # -fa handled inline with -ngl block; break on the others
-            if tok in {"-m", "--host", "-ngl", "--n-cpu-moe", "--cache-type-k", "--temp"}:
-                lines.append(" ".join(cur))
-                cur = []
-        cur.append(tok)
-    if cur:
-        lines.append(" ".join(cur))
-    return lines
 
 
 # ----------------------------------------------------------------------------
@@ -271,11 +367,13 @@ def render_llamaswap_unit(
     environment = f"EnvironmentFile={env_file}\n" if env_file else ""
     return f"""[Unit]
 Description=llama-swap model proxy
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
 [Service]
-{environment}ExecStart={swap_bin} --config {config_path} --listen {listen}
+{environment}ExecStart={swap_bin} --config {config_path} --listen {listen} -watch-config
 Restart=on-failure
+RestartSec=5
 User={user}
 
 [Install]
@@ -283,19 +381,24 @@ WantedBy=multi-user.target
 """
 
 
-def render_cleanup_script(swap_url: str = "http://localhost:8080",
+def render_cleanup_script(swap_url: str = "http://127.0.0.1:8080",
                           use_api_key: bool = True) -> str:
-    """Idle-aware VRAM cleanup: only unload when GPU is idle (util < 5%)."""
-    auth = ('-H "Authorization: Bearer $LLAMA_SWAP_API_KEY" '
-            if use_api_key else "")
+    """Unload models when every GPU is idle, so a request in progress is never cut off."""
+    auth = """printf 'header = "Authorization: Bearer %s"\\n' "$LLAMA_SWAP_API_KEY" | """ if use_api_key else ""
+    config = "-K - " if use_api_key else ""
     return f"""#!/bin/bash
-# llamactl idle VRAM cleanup — only unloads when the GPU is genuinely idle,
-# so it never interrupts an in-flight request.
-UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null | head -1)
-if [ -z "$UTIL" ]; then exit 0; fi
-if [ "$UTIL" -lt 5 ]; then
-    curl -s -X POST {auth}{swap_url}/api/models/unload >/dev/null 2>&1
-fi
+# llamactl idle VRAM cleanup. Unloads only when EVERY GPU stays under 5% for 10
+# seconds, so it never interrupts a request that is being answered.
+for _ in 1 2 3 4 5; do
+    UTIL=$(nvidia-smi --query-gpu=utilization.gpu --format=csv,noheader,nounits 2>/dev/null) || exit 0
+    [ -n "$UTIL" ] || exit 0
+    for U in $UTIL; do
+        case "$U" in *[!0-9]*) exit 0 ;; esac
+        [ "$U" -lt 5 ] || exit 0
+    done
+    sleep 2
+done
+{auth}curl -s {config}-X POST {swap_url}/api/models/unload >/dev/null 2>&1
 """
 
 
@@ -314,40 +417,18 @@ def render_concurrency_command(
     instance: ConcurrencyInstance,
     server_bin: str,
     gpu_vram_mb: int | None = None,
-    api_key_env_var: str = "LLAMA_SWAP_API_KEY",
-    use_api_key: bool = True,
+    features: ServerFeatures | None = None,
 ) -> str:
-    """Render one independent single-GPU server; multi-card splitting is never used."""
-    model = replace(instance.model)
-    model.n_cpu_moe = instance.resolved_n_cpu_moe(gpu_vram_mb)
-    if model.mtype == ModelType.MOE:
-        model.no_mmap = model.n_cpu_moe is not None
-
-    parts = [
-        f"/usr/bin/env CUDA_VISIBLE_DEVICES={instance.gpu_index}",
-        server_bin,
-        f"-m {model.path}",
-        f"--alias {instance.name}",
+    """One independent llama-server on one GPU; a model is never split across cards."""
+    model = replace(instance.model, n_cpu_moe=instance.resolved_n_cpu_moe(gpu_vram_mb))
+    model.in_ram = bool(model.n_cpu_moe)
+    return " ".join([
+        shlex.quote(server_bin),
+        f"-m {shlex.quote(model.path)}",
+        f"--alias {shlex.quote(instance.name)}",
         f"--host {instance.host} --port {instance.port}",
-        f"-ngl {model.ngl} -c {model.ctx}",
-    ]
-    if model.n_cpu_moe is not None:
-        parts.append(f"--n-cpu-moe {model.n_cpu_moe}")
-    if model.no_mmap:
-        parts.append("--no-mmap")
-    if model.jinja:
-        parts.append("--jinja")
-    if model.flash_attn:
-        parts.append("-fa on")
-    if model.kv_quant:
-        parts.append("--cache-type-k q8_0 --cache-type-v q8_0")
-    if model.mtype == ModelType.GEMMA:
-        parts.append(" ".join(GOOGLE_GEMMA_SAMPLING))
-    if model.extra_flags:
-        parts.append(" ".join(model.extra_flags))
-    if use_api_key:
-        parts.append(f"--api-key ${{{api_key_env_var}}}")
-    return " ".join(parts)
+        *model.flag_lines(features),
+    ])
 
 
 def render_concurrency_unit(
@@ -357,19 +438,23 @@ def render_concurrency_unit(
     user: str = "root",
     gpu_vram_mb: int | None = None,
     use_api_key: bool = True,
+    features: ServerFeatures | None = None,
 ) -> str:
-    command = render_concurrency_command(
-        instance, server_bin, gpu_vram_mb, use_api_key=use_api_key,
-    )
+    # The key is read from LLAMA_API_KEY in the env file. On the command line any
+    # user on the machine could see it with ps.
+    command = render_concurrency_command(instance, server_bin, gpu_vram_mb, features)
+    command = command.replace("%", "%%").replace("$", "$$")   # systemd expands both
     environment = f"EnvironmentFile={env_file}\n" if use_api_key else ""
     return f"""[Unit]
 Description=llamactl GPU {instance.gpu_index}: {instance.name}
-After=network.target
+After=network-online.target
+Wants=network-online.target
 
-# Optional router integration: route traffic to {instance.base_url}.
 [Service]
-{environment}ExecStart={command}
+{environment}Environment=CUDA_VISIBLE_DEVICES={instance.gpu_index} CUDA_DEVICE_ORDER=PCI_BUS_ID
+ExecStart={command}
 Restart=on-failure
+RestartSec=10
 User={user}
 
 [Install]
@@ -397,34 +482,33 @@ WantedBy=timers.target
 
 
 # ----------------------------------------------------------------------------
-# llama.cpp build command (the flags that took us hours to get right)
+# llama.cpp build command
 # ----------------------------------------------------------------------------
 def render_build_commands(
     cuda_arch: str | list[str],
-    nvcc_path: str = "/usr/local/cuda/bin/nvcc",
-    src_dir: str = "/root/llama.cpp",
+    nvcc_path: str,
+    src_dir: str,
     gcc_compat: str | None = None,
+    jobs: int | None = None,
 ) -> list[str]:
-    """
-    Returns the ordered shell commands to build llama.cpp with CUDA + OpenSSL.
-    OpenSSL is REQUIRED for -hf downloads over https (the 'HTTPS is not supported'
-    failure). gcc_compat sets a host compiler if the system gcc is too new.
-    """
-    if isinstance(cuda_arch, list):
-        cuda_arch = ";".join(dict.fromkeys(cuda_arch))
-    cmake_arch = f"'{cuda_arch}'" if ";" in cuda_arch else cuda_arch
+    """Configure and build llama-server and llama-bench with CUDA, in src_dir/build."""
+    arches = [cuda_arch] if isinstance(cuda_arch, str) else list(dict.fromkeys(cuda_arch))
+    src = shlex.quote(src_dir)
     cmake = [
-        f"cmake -B build -DGGML_CUDA=ON",
-        f"-DCMAKE_CUDA_ARCHITECTURES={cmake_arch}",
-        f"-DCMAKE_CUDA_COMPILER={nvcc_path}",
-        "-DLLAMA_OPENSSL=ON",
+        f"cmake -S {src} -B {src}/build -DCMAKE_BUILD_TYPE=Release",
+        "-DGGML_CUDA=ON",
+        f"-DCMAKE_CUDA_ARCHITECTURES={shlex.quote(';'.join(arches))}",
+        f"-DCMAKE_CUDA_COMPILER={shlex.quote(nvcc_path)}",
+        "-DLLAMA_OPENSSL=ON -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF",
     ]
+    if not nvcc_path.startswith("/usr/bin/"):
+        # Without these, CMake can pair this compiler with another toolkit's libraries, and
+        # the result only finds its CUDA libraries if the system happens to know the folder.
+        root = nvcc_path.removesuffix("/bin/nvcc")
+        cmake.append(f"-DCUDAToolkit_ROOT={shlex.quote(root)} -DCMAKE_BUILD_RPATH={shlex.quote(root + '/lib64')}")
     if gcc_compat:
-        cmake.append(f"-DCMAKE_CUDA_HOST_COMPILER={gcc_compat}")
+        cmake.append(f"-DCMAKE_CUDA_HOST_COMPILER={shlex.quote(gcc_compat)}")
     return [
-        "sudo apt-get update",
-        "sudo apt-get install -y build-essential cmake git libssl-dev libcurl4-openssl-dev",
-        f"cd {src_dir}",
         " ".join(cmake),
-        "cmake --build build --config Release -j$(nproc)",
+        f"cmake --build {src}/build --config Release -j {jobs or 4} --target llama-server llama-bench",
     ]

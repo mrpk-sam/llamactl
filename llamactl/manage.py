@@ -1,30 +1,24 @@
 """
-Manager operations for llamactl — the daily-driver toolkit.
-
-These replace the shell aliases built during bring-up (addmodel/freegpu/clearvram/
-modelcheck) and add the live --n-cpu-moe tuner that automates the binary-search
-we did by hand (gpt-oss=8, 35B=24) against real nvidia-smi.
-
-Everything talks to a running llama-swap over HTTP and edits config.yaml in place
-(with backup). GPU-touching ops (tuner) shell out to the real llama-server; those
-are the parts that can only be exercised on the target box.
+Everyday operations: list and check models, free the GPU, find and add models on
+Hugging Face, and tune how much of a mixture-of-experts model stays in RAM.
 """
 from __future__ import annotations
 
-import datetime
+import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
+import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-
-import yaml  # PyYAML; used to safely round-trip config.yaml
 
 from . import config as cfg
 
@@ -34,7 +28,7 @@ from . import config as cfg
 # ----------------------------------------------------------------------------
 @dataclass
 class SwapClient:
-    base_url: str = "http://localhost:8080"
+    base_url: str = "http://127.0.0.1:8080"
     api_key: str = ""
 
     def _headers(self) -> dict:
@@ -64,26 +58,36 @@ class SwapClient:
         except Exception as e:
             return 0, str(e)
 
-    def list_models(self) -> list[str]:
-        code, body = self._get("/v1/models")
+    def models_status(self, timeout: int = 5) -> tuple[int, list[str]]:
+        """(HTTP status, model names). 0 = not reachable, 401 = wrong or missing key."""
+        code, body = self._get("/v1/models", timeout=timeout)
         if code != 200:
-            return []
+            return code, []
+        try:
+            return code, [m["id"] for m in json.loads(body).get("data", [])]
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
+            return code, []
+
+    def list_models(self) -> list[str]:
+        return self.models_status()[1]
+
+    def running(self) -> list[dict] | None:
+        """Loaded models, or None if llama-swap can't be asked."""
+        code, body = self._get("/running", timeout=5)
+        try:
+            return list(json.loads(body).get("running") or []) if code == 200 else None
+        except (json.JSONDecodeError, AttributeError, TypeError):
+            return None
 
     def health(self) -> int:
-        code, _ = self._get("/health", timeout=2)
-        return code
-        try:
-            data = json.loads(body)
-            return [m["id"] for m in data.get("data", [])]
-        except (json.JSONDecodeError, KeyError):
-            return []
+        return self._get("/health", timeout=2)[0]
 
     def unload_all(self) -> bool:
         code, _ = self._post("/api/models/unload")
         return code in (200, 204)
 
     def unload(self, model: str) -> bool:
-        code, _ = self._post(f"/api/models/unload/{model}")
+        code, _ = self._post("/api/models/unload/" + urllib.parse.quote(model, safe=""))
         return code in (200, 204)
 
     def ping_model(self, model: str, timeout: int = 300) -> int:
@@ -213,7 +217,7 @@ def gpu_mem_total_mb(gpu_index: int = 0) -> int | None:
 # ----------------------------------------------------------------------------
 def _vram_status(client: SwapClient | ServerPool) -> str:
     indexes = ([instance.gpu_index for instance in client.instances]
-               if isinstance(client, ServerPool) else [0])
+               if isinstance(client, ServerPool) else [stat.index for stat in gpu_stats()] or [0])
     values = []
     for index in dict.fromkeys(indexes):
         used, total = gpu_mem_used_mb(index), gpu_mem_total_mb(index)
@@ -229,7 +233,7 @@ def startpool(pool: ServerPool) -> str:
 def freegpu(client: SwapClient | ServerPool) -> str:
     """Unload all llama-swap models. Returns a status line with VRAM after."""
     ok = client.stop_all() if isinstance(client, ServerPool) else client.unload_all()
-    time.sleep(1)
+    time.sleep(3)
     vram = _vram_status(client)
     action = "stopped" if isinstance(client, ServerPool) else "unloaded"
     return f"{action}={'ok' if ok else 'FAILED'}  vram_used={vram}"
@@ -278,11 +282,8 @@ def modelcheck(client: SwapClient | ServerPool) -> list[tuple[str, int]]:
 # ----------------------------------------------------------------------------
 # addmodel — the smart one
 # ----------------------------------------------------------------------------
-QUANT_SUFFIXES = ["-Q4_K_M", "-Q5_K_M", "-Q6_K", "-Q8_0", "-UD-Q4_K_XL",
-                  "-Q4_K_S", "-Q3_K_M", "-MXFP4", "-mxfp4", "-q8_0", "-q4_k_m"]
 HF_API_BASE = "https://huggingface.co/api"
 HF_BASE = "https://huggingface.co"
-_GGUF_SHARD = re.compile(r"-\d{5}-of-\d{5}\.gguf$", re.IGNORECASE)
 _QUANT = re.compile(
     r"(?:^|[-_.])((?:UD-)?(?:IQ\d(?:_[A-Z0-9]+)*|Q\d(?:_[A-Z0-9]+)*|"
     r"MXFP\d+(?:_[A-Z0-9]+)*|BF16|F16|F32))(?:[-_.]|$)",
@@ -297,13 +298,14 @@ _QUANT_SUFFIX = re.compile(
 
 @dataclass(frozen=True)
 class HFGGUFFile:
-    """One directly downloadable, single-file GGUF search result."""
+    """One downloadable GGUF model: a single file, or the first of its parts."""
     repo_id: str
     filename: str
     url: str
     revision: str
-    size_bytes: int | None = None
+    size_bytes: int | None = None      # all parts together
     downloads: int = 0
+    parts: int = 1
 
     @property
     def quantization(self) -> str:
@@ -313,7 +315,8 @@ class HFGGUFFile:
     @property
     def display_label(self) -> str:
         size = format_file_size(self.size_bytes)
-        return f"{self.filename}  ({self.quantization}, {size}) — {self.repo_id}"
+        split = f", {self.parts} parts" if self.parts > 1 else ""
+        return f"{self.filename}  ({self.quantization}, {size}{split}) — {self.repo_id}"
 
 
 def format_file_size(size_bytes: int | None) -> str:
@@ -327,8 +330,13 @@ def format_file_size(size_bytes: int | None) -> str:
     return f"{size_bytes} B"
 
 
+def _hf_headers() -> dict:
+    token = os.environ.get("HF_TOKEN", "")
+    return {"User-Agent": "llamactl", **({"Authorization": f"Bearer {token}"} if token else {})}
+
+
 def _hf_get_json(url: str, timeout: int = 20):
-    request = urllib.request.Request(url, headers={"User-Agent": "llamactl/0.1.0"})
+    request = urllib.request.Request(url, headers=_hf_headers())
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             return json.load(response)
@@ -338,18 +346,31 @@ def _hf_get_json(url: str, timeout: int = 20):
         raise RuntimeError(f"could not reach Hugging Face: {error}") from error
 
 
-def _is_standalone_gguf(filename: str) -> bool:
+_PART = re.compile(r"-(\d{5})-of-(\d{5})(?=\.gguf$)", re.IGNORECASE)
+
+
+def split_parts(filename: str) -> list[str]:
+    """Every file of a split model, given any one of them; [filename] if it isn't split."""
+    match = _PART.search(filename)
+    if not match:
+        return [filename]
+    return [f"{filename[:match.start()]}-{n:05d}-of-{match.group(2)}{filename[match.end():]}"
+            for n in range(1, int(match.group(2)) + 1)]
+
+
+def _is_model_gguf(filename: str, names: set[str]) -> bool:
+    """A model to offer: not a projector, and for split models the first part of a full set."""
     lower = filename.lower()
-    return (
-        lower.endswith(".gguf")
-        and not _GGUF_SHARD.search(filename)
-        and not any(word in lower for word in ("mmproj", "projector", "adapter"))
-    )
+    if not lower.endswith(".gguf") or any(w in lower for w in ("mmproj", "projector", "adapter", "imatrix")):
+        return False
+    parts = split_parts(filename)
+    return parts[0] == filename and all(part in names for part in parts)
 
 
 def search_hf_gguf(query: str, limit: int = 40, repo_limit: int = 8) -> list[HFGGUFFile]:
     """
-    Search public Hugging Face model repos and return standalone GGUF files.
+    Search Hugging Face model repos and return their GGUF models. Gated repos are
+    left out unless HF_TOKEN is set.
 
     Download URLs are pinned to the repo SHA returned by the search API, so a
     later repo update cannot silently change the selected model.
@@ -373,7 +394,8 @@ def search_hf_gguf(query: str, limit: int = 40, repo_limit: int = 8) -> list[HFG
     results: list[HFGGUFFile] = []
     seen: set[tuple[str, str]] = set()
     for model in models:
-        if not isinstance(model, dict) or model.get("private") or model.get("gated"):
+        if not isinstance(model, dict) or (
+                (model.get("private") or model.get("gated")) and not os.environ.get("HF_TOKEN")):
             continue
         repo_id = model.get("id") or model.get("modelId")
         revision = model.get("sha") or "main"
@@ -385,7 +407,7 @@ def search_hf_gguf(query: str, limit: int = 40, repo_limit: int = 8) -> list[HFG
             for item in model.get("siblings", [])
             if isinstance(item, dict) and isinstance(item.get("rfilename"), str)
         ]
-        names = [name for name in names if _is_standalone_gguf(name)]
+        names = [name for name in names if _is_model_gguf(name, set(names))]
         if not names:
             continue
 
@@ -414,8 +436,10 @@ def search_hf_gguf(query: str, limit: int = 40, repo_limit: int = 8) -> list[HFG
                 filename=filename,
                 url=f"{HF_BASE}/{repo_path}/resolve/{rev_path}/{file_path}?download=true",
                 revision=revision,
-                size_bytes=sizes.get(filename),
+                size_bytes=(sum(sizes[part] for part in split_parts(filename))
+                            if all(part in sizes for part in split_parts(filename)) else None),
                 downloads=downloads,
+                parts=len(split_parts(filename)),
             ))
             if len(results) >= limit:
                 return results
@@ -423,22 +447,13 @@ def search_hf_gguf(query: str, limit: int = 40, repo_limit: int = 8) -> list[HFG
 
 
 def derive_model_name(filename: str) -> str:
-    """Strip .gguf + quant suffix, lowercase, tidy separators. Mirrors the alias."""
-    name = filename
+    """A tidy model id from a file name: no .gguf, part number or quantization."""
+    name = _PART.sub("", filename)
     if name.lower().endswith(".gguf"):
         name = name[:-5]
-    stripped = _QUANT_SUFFIX.sub("", name)
-    if stripped != name:
-        name = stripped
-    else:
-        for suf in QUANT_SUFFIXES:
-            if name.endswith(suf):
-                name = name[: -len(suf)]
-                break
-    name = name.lower().replace("_", "-").replace(".", "-")
-    # collapse repeats
-    name = re.sub(r"-{2,}", "-", name).strip("-")
-    return name
+    name = _QUANT_SUFFIX.sub("", name)
+    name = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    return name or "model"
 
 
 def gguf_filename_from_url(url: str) -> str:
@@ -451,32 +466,136 @@ def is_gguf_url(value: str) -> bool:
     return parsed.scheme in ("http", "https") and parsed.path.lower().endswith(".gguf")
 
 
+def _hf_file_facts(url: str) -> tuple[int | None, str | None]:
+    """(size, sha256) of a Hugging Face file, from the headers of its download link."""
+    class Stop(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args, **kwargs):
+            return None
+    request = urllib.request.Request(url, headers=_hf_headers(), method="HEAD")
+    try:
+        response = urllib.request.build_opener(Stop).open(request, timeout=20)
+    except urllib.error.HTTPError as error:
+        if error.code not in (301, 302, 303, 307, 308):
+            raise
+        response = error
+    size = response.headers.get("X-Linked-Size") or response.headers.get("Content-Length")
+    etag = (response.headers.get("X-Linked-Etag") or "").strip('"')
+    return (int(size) if size and size.isdigit() else None,
+            etag if re.fullmatch(r"[0-9a-f]{64}", etag) else None)
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else _slow(handle)
+
+
+def _slow(handle) -> str:                       # Python 3.10
+    digest = hashlib.sha256()
+    while chunk := handle.read(1 << 22):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _download(url: str, dest: Path, size: int | None, log) -> None:
+    """Download to <name>.part, continuing an earlier attempt, and retry dropped connections."""
+    part = dest.with_name(dest.name + ".part")
+    shown = 0.0
+    for attempt in range(8):
+        have = part.stat().st_size if part.exists() else 0
+        if size and have >= size:
+            break
+        headers = _hf_headers() if urllib.parse.urlparse(url).hostname == "huggingface.co" else {
+            "User-Agent": "llamactl"}
+        if have:
+            headers["Range"] = f"bytes={have}-"
+        try:
+            request = urllib.request.Request(url)
+            for key, value in headers.items():   # the token must not follow a redirect elsewhere
+                request.add_unredirected_header(key, value) if key == "Authorization" else \
+                    request.add_header(key, value)
+            with urllib.request.urlopen(request, timeout=60) as response:
+                resumed = response.status == 206
+                have = have if resumed else 0
+                with part.open("ab" if resumed else "wb") as out:
+                    while chunk := response.read(1 << 20):
+                        out.write(chunk)
+                        have += len(chunk)
+                        if time.monotonic() - shown > 10:
+                            shown = time.monotonic()
+                            log(f"  {format_file_size(have)}" + (f" of {format_file_size(size)}" if size else ""))
+            if not size or have >= size:
+                break
+        except urllib.error.HTTPError as error:
+            if error.code in (401, 403, 404):
+                raise
+        except OSError:
+            pass
+        time.sleep(min(30, 2 ** attempt))
+        log("  connection dropped, continuing")
+    if size and part.stat().st_size != size:
+        raise OSError(f"incomplete download: {part.stat().st_size} of {size} bytes")
+    os.replace(part, dest)
+
+
 def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -> str | None:
     """
-    wget -c the file into models_dir. Returns the local path, or None on failure.
-    We ALWAYS download to a local path and pin -m to it — never bare -hf (repo drift
-    is the bug that broke gpt-oss when the repo added eagle3 drafts).
+    Download a model (every part of a split one) and return the local path, or None.
+    Files are checked against the checksum Hugging Face publishes. Models are always
+    served from a local file, so a change in the repo can't change what runs.
     """
-    filename = gguf_filename_from_url(url)
-    if not filename.lower().endswith(".gguf"):
-        log("download URL does not point to a .gguf file")
+    if not gguf_filename_from_url(url).lower().endswith(".gguf"):
+        log("the link does not point to a .gguf file")
         return None
-    dest = str(Path(models_dir) / filename)
+    parsed = urllib.parse.urlparse(url)
+    folder, name = os.path.split(urllib.parse.unquote(parsed.path))
+    urls = {part: urllib.parse.urlunparse(parsed._replace(path=urllib.parse.quote(f"{folder}/{part}")))
+            for part in split_parts(name)}
+    first = Path(models_dir) / split_parts(name)[0]
     if dry_run:
-        log(f"[DRY] wget -c -O {dest} {url}")
-        return dest
-    Path(models_dir).mkdir(parents=True, exist_ok=True)
-    log(f"downloading {filename} …")
-    out = subprocess.run(["wget", "-c", "-O", dest, url],
-                         capture_output=True, text=True, check=False)
-    if out.returncode != 0:
-        log(f"download failed: {out.stderr[-300:]}")
+        for part, link in urls.items():
+            log(f"[DRY] download {link} to {models_dir}/{part}")
+        return str(first)
+    try:
+        Path(models_dir).mkdir(parents=True, exist_ok=True)
+        facts = {part: _hf_file_facts(link) for part, link in urls.items()}
+        todo = [p for p, (size, _) in facts.items()
+                if not (Path(models_dir, p).exists() and size in (None, Path(models_dir, p).stat().st_size))]
+        needed = sum((facts[p][0] or 0) - (Path(models_dir, p + ".part").stat().st_size
+                     if Path(models_dir, p + ".part").exists() else 0) for p in todo)
+        free = shutil.disk_usage(models_dir).free
+        if needed > free - 2 * 1024 ** 3:
+            log(f"not enough disk space in {models_dir}: needs {format_file_size(needed)}, "
+                f"{format_file_size(free)} free (2 GiB is kept in reserve)")
+            return None
+        for part in urls:
+            dest = Path(models_dir, part)
+            if part not in todo:
+                log(f"already here: {dest}")
+                continue
+            size, sha = facts[part]
+            if dest.exists():
+                log(f"{dest} exists with a different size; move it away first")
+                return None
+            log(f"downloading {part} ({format_file_size(size)})")
+            _download(urls[part], dest, size, log)
+            if sha:
+                log("  checking the checksum")
+                if sha256(dest) != sha:
+                    dest.unlink()
+                    log("  the checksum is wrong; the file was deleted. Try again")
+                    return None
+            if not verify_gguf_header(str(dest)):
+                dest.unlink()
+                log("  this is not a GGUF file; it was deleted")
+                return None
+    except (OSError, ValueError) as error:
+        log(f"download failed: {error}")
         return None
-    return dest
+    return str(first)
 
 
 def verify_gguf_header(path: str) -> bool:
-    """Cheap corruption check: GGUF magic is 'GGUF' at byte 0."""
+    """GGUF files start with the letters GGUF."""
     try:
         with open(path, "rb") as f:
             return f.read(4) == b"GGUF"
@@ -484,214 +603,176 @@ def verify_gguf_header(path: str) -> bool:
         return False
 
 
-def add_model_to_config(
-    config_path: str,
-    spec: cfg.ModelSpec,
-    server_bin: str,
-    log=print,
-    dry_run: bool = False,
-) -> bool:
-    """
-    Insert a new model stanza into config.yaml, preserving apiKeys and existing
-    models. Dup-safe: refuses if the name already exists. Backs up first.
-    """
-    p = Path(config_path)
-    if not p.exists():
-        log(f"config not found: {config_path}")
-        return False
-
-    doc = yaml.safe_load(p.read_text()) or {}
-    models = doc.get("models", {})
-    if spec.name in models:
-        log(f"'{spec.name}' already in config — skipping (edit it instead)")
-        return False
-
-    # Build the stanza as a dict matching llama-swap's schema
-    stanza = {
-        "cmd": spec.build_cmd(server_bin) + "\n",  # block scalar
-        "ttl": spec.ttl,
-    }
-    if spec.health_timeout and spec.health_timeout != 120:
-        stanza["healthCheckTimeout"] = spec.health_timeout
-    models[spec.name] = stanza
-    doc["models"] = models
-
-    if dry_run:
-        log(f"[DRY] would add stanza '{spec.name}' to {config_path}")
-        log("---- generated cmd ----")
-        log(spec.build_cmd(server_bin))
-        return True
-
-    # backup
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    shutil.copy2(config_path, f"{config_path}.bak-{ts}")
-
-    # Re-render via our own renderer to keep the nice multi-line cmd formatting,
-    # rather than PyYAML's default flow style which mangles the cmd block.
-    specs = _reparse_specs(doc, server_bin)
-    # ensure our new spec is represented exactly as built
-    rendered = _render_from_doc(doc, server_bin)
-    p.write_text(rendered)
-    log(f"added '{spec.name}' and wrote {config_path} (backup .bak-{ts})")
-    return True
-
-
-def _reparse_specs(doc: dict, server_bin: str):
-    """Placeholder for future round-trip fidelity; not needed for append path."""
-    return doc.get("models", {})
-
-
-def _render_from_doc(doc: dict, server_bin: str) -> str:
-    """
-    Render a full config.yaml from a parsed doc, keeping apiKeys and using a
-    clean multi-line cmd block for each model. We reconstruct the cmd string as
-    stored (already a full command) and re-wrap it.
-    """
-    lines: list[str] = []
-    if "apiKeys" in doc and doc["apiKeys"]:
-        lines.append("apiKeys:")
-        for k in doc["apiKeys"]:
-            lines.append(f'  - "{k}"')
-        lines.append("")
-    lines.append("models:")
-    for name, stanza in doc.get("models", {}).items():
-        lines.append(f'  "{name}":')
-        lines.append("    cmd: |")
-        cmd = (stanza.get("cmd") or "").strip()
-        for chunk in cfg._wrap_cmd(cmd):
-            lines.append(f"      {chunk}")
-        lines.append(f"    ttl: {stanza.get('ttl', 600)}")
-        if "healthCheckTimeout" in stanza:
-            lines.append(f"    healthCheckTimeout: {stanza['healthCheckTimeout']}")
-        lines.append("")
-    return "\n".join(lines).rstrip() + "\n"
-
-
-def remove_model_from_config(config_path: str, name: str, log=print, dry_run: bool = False) -> bool:
-    p = Path(config_path)
-    doc = yaml.safe_load(p.read_text()) or {}
-    if name not in doc.get("models", {}):
-        log(f"'{name}' not in config")
-        return False
-    if dry_run:
-        log(f"[DRY] would remove '{name}' from {config_path}")
-        return True
-    ts = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-    shutil.copy2(config_path, f"{config_path}.bak-{ts}")
-    del doc["models"][name]
-    p.write_text(_render_from_doc(doc, ""))
-    log(f"removed '{name}' (backup .bak-{ts})")
-    return True
-
-
 # ----------------------------------------------------------------------------
-# The --n-cpu-moe tuner — automates the manual binary search
+# Tuner: the fewest MoE layers in RAM that still fit on the GPU
 # ----------------------------------------------------------------------------
 @dataclass
 class TuneResult:
     n_cpu_moe: int
-    fit: bool
-    vram_used_mb: int | None
-    tokens_per_sec: float | None
-    note: str = ""
+    vram_used_mb: int | None = None
+    free_mb: int | None = None
+    tokens_per_sec: float | None = None
 
 
-def tune_moe(
-    model_path: str,
-    server_bin: str,
-    ctx: int = 16384,
-    vram_budget_mb: int | None = None,
-    start: int = 8,
-    step: int = 8,
-    max_n: int = 48,
-    headroom_mb: int = 1024,
-    jinja: bool = True,
-    log=print,
-    dry_run: bool = False,
-    gpu_index: int = 0,
-) -> TuneResult | None:
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def smallest_that_fits(fits, low: int, high: int, guess: int) -> int | None:
     """
-    Binary-ish search for the smallest --n-cpu-moe that fits with headroom.
-    Launches llama-server on a scratch port, loads, measures VRAM, kills it.
-    Lower n = more experts on GPU = faster but more VRAM. We want the smallest
-    n that still leaves `headroom_mb` free — exactly the by-hand tune (gpt-oss=8,
-    35B=24) but automated.
-
-    Real execution needs a GPU; dry_run prints the plan.
+    Smallest n in low..high for which fits(n) is true, assuming that once it fits,
+    larger n fit too. Starts at the guess to need few tries, and always ends.
     """
-    if vram_budget_mb is None:
-        vram_budget_mb = gpu_mem_total_mb(gpu_index) or 12282
-    port = 9997
-
-    def try_n(n: int) -> tuple[bool, int | None]:
-        flags = [
-            server_bin, "-m", model_path,
-            "--host", "127.0.0.1", "--port", str(port),
-            "-ngl", "99", "--n-cpu-moe", str(n), "-c", str(ctx),
-            "--no-mmap", "-fa", "on",
-        ]
-        if jinja:
-            flags.append("--jinja")
-        cmd = f"CUDA_VISIBLE_DEVICES={gpu_index} " + " ".join(flags)
-        if dry_run:
-            log(f"[DRY] try n={n}: {cmd}")
-            return True, None
-        env = os.environ.copy()
-        env["CUDA_VISIBLE_DEVICES"] = str(gpu_index)
-        proc = subprocess.Popen(flags, env=env, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
-        try:
-            # wait for load (poll /health up to 120s)
-            loaded = False
-            for _ in range(120):
-                time.sleep(1)
-                try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=2) as rsp:
-                        if rsp.status == 200:
-                            loaded = True
-                            break
-                except Exception:
-                    if proc.poll() is not None:  # process died (OOM)
-                        return False, None
-            if not loaded:
-                return False, None
-            time.sleep(2)
-            used = gpu_mem_used_mb(gpu_index)
-            return True, used
-        finally:
-            proc.terminate()
-            try:
-                proc.wait(timeout=15)
-            except Exception:
-                proc.kill()
-            time.sleep(2)
-
-    log(f"tuning --n-cpu-moe for {Path(model_path).name} "
-        f"(budget {vram_budget_mb}MiB, headroom {headroom_mb}MiB)")
-    best: TuneResult | None = None
-    n = start
-    while n <= max_n:
-        ok, used = try_n(n)
-        if dry_run:
-            return TuneResult(n_cpu_moe=start, fit=True, vram_used_mb=None,
-                              tokens_per_sec=None, note="(dry-run) plan only")
-        if ok and used is not None:
-            free = vram_budget_mb - used
-            log(f"  n={n}: loaded, vram_used={used}MiB, free={free}MiB")
-            if free >= headroom_mb:
-                # fits with headroom — this is a candidate; try to go LOWER (faster)
-                best = TuneResult(n, True, used, None, f"fits with {free}MiB free")
-                if n == start:
-                    # already at the lowest we tried; try even lower
-                    lower = max(0, n - step)
-                    if lower < n:
-                        n = lower
-                        continue
-                break
-            else:
-                log(f"  n={n}: too tight ({free}MiB free) — raising")
-                n += step
+    best = None
+    n = min(max(guess, low), high)
+    while low <= high:
+        if fits(n):
+            best, high = n, n - 1
         else:
-            log(f"  n={n}: failed to load (likely OOM) — raising")
-            n += step
+            low = n + 1
+        if best is not None and low <= high and best == guess:
+            n = max(low, best - 2)          # the estimate is usually close
+        elif best is None and n == guess:
+            n = min(high, n + 3)
+        else:
+            n = (low + high) // 2
     return best
+
+
+_MOE_FLAG = ("--n-cpu-moe", "-ncmoe")
+
+
+def server_command(cmd: str, ctx: int | None = None) -> tuple[list[str] | None, str]:
+    """
+    Split a llama-swap cmd into words, ready to run with other --n-cpu-moe values.
+    Returns (words, model path), or (None, why this can't be tuned).
+    """
+    lines = [line for line in cmd.replace("\\\n", " ").splitlines() if not line.lstrip().startswith("#")]
+    try:
+        words = shlex.split(" ".join(lines))
+    except ValueError as error:
+        return None, f"can't parse this model's command: {error}"
+    server = next((i for i, w in enumerate(words) if os.path.basename(w) == "llama-server"), None)
+    if server is None:
+        return None, "this entry does not run llama-server, so it can't be tuned"
+    if any("${" in w and w != "${PORT}" for w in words):
+        return None, "this entry uses macros; tune its model file instead: llamactl tune /path/model.gguf"
+    path, result, i = "", words[:server + 1], server + 1
+    while i < len(words):
+        word = words[i]
+        value = words[i + 1] if i + 1 < len(words) else ""
+        if word in _MOE_FLAG:
+            i += 2
+            continue
+        if word in ("-m", "--model"):
+            path = value
+        if word in ("-c", "--ctx-size") and ctx:
+            result += [word, str(ctx)]
+            i += 2
+            continue
+        result.append(word)
+        i += 1
+    return (result, path) if path else (None, "this entry has no local model file (-m)")
+
+
+def tune_moe(model_path: str, server_bin: str, ctx: int = 16384, gpu_index: int = 0,
+             headroom_mb: int = cfg.HEADROOM_MB, log=print, dry_run: bool = False,
+             command: list[str] | None = None, env: dict[str, str] | None = None) -> TuneResult | None:
+    """
+    Load the model with different --n-cpu-moe values on a private port and find the
+    smallest that leaves `headroom_mb` free on one GPU. Measures speed on the way.
+    `command` is a configured model's own command (see server_command), so that all
+    its other settings count; without it, llamactl's defaults for this model are used.
+    """
+    try:
+        info = cfg.gguf.model_info(model_path)
+    except (OSError, ValueError) as error:
+        log(f"can't read {model_path}: {error}")
+        return None
+    if not info.is_moe:
+        log("this is not a mixture-of-experts model; there is nothing to tune")
+        return None
+    total = gpu_mem_total_mb(gpu_index)
+    if not total and not dry_run:
+        log(f"can't read the memory of GPU {gpu_index}")
+        return None
+    layers = info.layers or cfg.UNKNOWN_MOE_LAYERS
+    spec = cfg.ModelSpec("tune", model_path, cfg.ModelType.MOE, ctx=ctx, jinja=True)
+    if command:
+        given = next((command[i + 1] for i, w in enumerate(command[:-1])
+                      if w in ("-c", "--ctx-size") and i and command[i - 1] != "taskset"), "")
+        spec.ctx = int(given) if given.isdigit() else ctx
+    need = info.file_bytes // (1024 * 1024) + cfg.COMPUTE_MB + cfg.estimate_kv_mb(info, spec.ctx, spec.kv_quant)
+    guess = cfg.estimate_n_cpu_moe(need, layers, (total or 12282) - headroom_mb) or 0
+    features = cfg.server_features(server_bin)
+    port = free_port() if not dry_run else 9997
+    results: dict[int, TuneResult] = {}
+
+    def trial_command(n: int) -> list[str]:
+        if command:
+            return [str(port) if w in ("${PORT}", "'${PORT}'") else w for w in command] + ["--n-cpu-moe", str(n)]
+        trial = replace(spec, n_cpu_moe=n, in_ram=n > 0, ngl=99)
+        return [server_bin, "-m", model_path, "--host", "127.0.0.1", "--port", str(port),
+                *shlex.split(" ".join(trial.flag_lines(features)))]
+
+    if dry_run:
+        log(f"[DRY] CUDA_VISIBLE_DEVICES={gpu_index} " + " ".join(trial_command(guess)))
+        log(f"[DRY] then try other values between 0 and {layers}, keeping {headroom_mb} MiB free")
+        return TuneResult(guess)
+
+    def fits(n: int) -> bool:
+        log(f"  {n} layers' experts in RAM: loading…")
+        run_env = {**os.environ, **(env or {}), "CUDA_VISIBLE_DEVICES": str(gpu_index),
+                   "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+        run_env.pop("LLAMA_API_KEY", None)
+        with tempfile.TemporaryFile() as output:
+            process = subprocess.Popen(trial_command(n), env=run_env, stdout=output, stderr=subprocess.STDOUT)
+            try:
+                deadline = time.monotonic() + 900
+                client = SwapClient(f"http://127.0.0.1:{port}")
+                while client.health() != 200:
+                    if process.poll() is not None:
+                        output.seek(0)
+                        text = output.read().decode(errors="replace")
+                        if not re.search(r"out of memory|failed to allocate|unable to allocate|cudaMalloc", text, re.I):
+                            raise RuntimeError("llama-server failed for another reason than memory:\n"
+                                               + "\n".join(text.strip().splitlines()[-8:]))
+                        log("    out of memory")
+                        return False
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("the model did not load within 15 minutes")
+                    time.sleep(1)
+                code, body = client._post("/completion", {"prompt": "Write a short story about a lighthouse.",
+                                                          "n_predict": 96, "temperature": 0}, timeout=600)
+                used = gpu_mem_used_mb(gpu_index)
+                if code != 200 or used is None or total is None:
+                    log("    loaded, but could not answer a request")
+                    return False
+                speed = json.loads(body).get("timings", {}).get("predicted_per_second")
+                result = TuneResult(n, used, total - used, speed)
+                enough = result.free_mb >= headroom_mb
+                log(f"    {result.free_mb} MiB free, {speed or 0:.1f} tokens/s" + ("" if enough else ": too tight"))
+                if enough:
+                    results[n] = result
+                return enough
+            finally:
+                process.terminate()
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+                time.sleep(1)
+
+    log(f"{Path(model_path).name}: {layers} layers, GPU {gpu_index} with {total} MiB")
+    try:
+        best = smallest_that_fits(fits, 0, layers, guess)
+    except RuntimeError as error:
+        log(str(error))
+        return None
+    if best is None:
+        log("nothing fits, even with every layer's experts in RAM; use a smaller context or quantization")
+        return None
+    return results[best]

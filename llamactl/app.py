@@ -1,503 +1,705 @@
 """
-llamactl TUI — Textual app tying together detection, install, and management.
+The terminal interface: Overview, Models and Setup, with one activity log below.
 
-Screens:
-  - Dashboard: detected hardware + live GPU/model status (auto-refreshing)
-  - Setup:     review the install plan, run dry-run, then real install
-  - Models:    list configured models, load/unload, add, remove, health-check
-  - Tuner:     run the --n-cpu-moe autotuner for a model
-
-Kept deliberately dependency-light (Textual + our own modules). Every action
-routes through the phase 1-3 logic that's already tested; the TUI is a shell.
+It calls the same functions as the command line. Anything slow runs in a worker
+thread, one job at a time, and reports in the activity log.
 """
 from __future__ import annotations
 
-import asyncio
+import os
+import socket
+import threading
+import time
 from pathlib import Path
 
+from rich.text import Text
+from textual import on, work
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.screen import Screen
+from textual.screen import ModalScreen
+from textual.theme import Theme
 from textual.widgets import (
-    Header, Footer, Static, Button, DataTable, Log, Input, Label, TabbedContent,
-    TabPane, Select,
+    Button, Checkbox, DataTable, Footer, Input, Label, RichLog, Select, Static, TabbedContent, TabPane,
 )
-from textual import work, on
 
-from . import detect as detect_mod
+from . import __version__
 from . import config as cfg
+from . import detect as detect_mod
 from . import installer as inst
-from . import manage
+from . import manage, ops, state, swapconfig
+
+THEME = Theme(
+    name="llamactl", dark=True,
+    background="#14171a", surface="#1b1f23", panel="#262c31", foreground="#d8dcdf",
+    primary="#d9a05b", secondary="#8fa3b0", accent="#d9a05b",
+    success="#7fb77e", warning="#e0b84c", error="#d9705f",
+)
+GOOD, WARN, BAD, DIM = "#7fb77e", "#e0b84c", "#d9705f", "#7d878e"
 
 
-# ----------------------------------------------------------------------------
-# Shared app state
-# ----------------------------------------------------------------------------
 class State:
+    """What this machine looks like, and how to talk to its llama-swap."""
     def __init__(self):
-        self.detected: detect_mod.Detected | None = None
+        self.detected = detect_mod.Detected()
         self.plan = inst.InstallPlan()
-        self.client = manage.SwapClient()
-        self.pool = manage.ServerPool([])
-        # try to load api key from env file if it exists
-        self._load_key()
 
-    def _load_key(self):
-        p = Path(self.plan.env_file)
-        if p.exists():
-            try:
-                for line in p.read_text().splitlines():
-                    if line.startswith("LLAMA_SWAP_API_KEY="):
-                        self.client.api_key = line.split("=", 1)[1].strip()
-            except OSError:
-                pass
-        self.refresh_pool()
-
-    def refresh_pool(self):
-        self.pool = manage.ServerPool.from_specs(self.plan.instances, self.client.api_key)
+    def load(self, mode: str | None = None):
+        self.detected = detect_mod.detect_all()
+        self.plan = inst.build_plan(self.detected, mode=cfg.DeploymentMode(mode) if mode else None)
 
     @property
-    def manager(self) -> manage.SwapClient | manage.ServerPool:
-        return self.pool if self.plan.mode == cfg.DeploymentMode.CONCURRENCY else self.client
+    def concurrency(self) -> bool:
+        return self.plan.mode == cfg.DeploymentMode.CONCURRENCY
 
 
 STATE = State()
 
 
+def gigabytes(mb: float | None) -> str:
+    return "?" if mb is None else f"{mb / 1024:.1f}"
+
+
+def bar(used: float | None, total: float | None, width: int = 24) -> Text:
+    """A usage bar that turns yellow, then red, as it fills up."""
+    share = min(1.0, (used or 0) / total) if total else 0.0
+    color = BAD if share > 0.95 else WARN if share > 0.85 else GOOD
+    filled = round(share * width)
+    return Text("━" * filled, color) + Text("━" * (width - filled), "#3a4248")
+
+
 # ----------------------------------------------------------------------------
-# Dashboard
+# Dialogs
 # ----------------------------------------------------------------------------
-class Dashboard(Static):
+class Confirm(ModalScreen[bool]):
+    """A yes/no question. Enter and Escape both mean no unless Yes is chosen."""
+    BINDINGS = [Binding("escape", "dismiss(False)", "Cancel"), Binding("y", "dismiss(True)", "Yes"),
+                Binding("n", "dismiss(False)", "No")]
+
+    def __init__(self, question: str, yes: str = "Yes"):
+        super().__init__()
+        self.question, self.yes = question, yes
+
     def compose(self) -> ComposeResult:
-        yield Static(id="hw")
-        yield Static(id="gpu")
-        yield Button("Refresh", id="refresh", variant="primary")
+        with Vertical(classes="dialog"):
+            yield Label(self.question, markup=False)
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel (n)", id="no")
+                yield Button(f"{self.yes} (y)", id="yes", variant="primary")
 
     def on_mount(self):
-        self.refresh_hw()
-        self.set_interval(5, self.refresh_gpu)
-        self.refresh_gpu()
+        self.query_one("#no", Button).focus()
 
-    def refresh_hw(self):
-        if STATE.detected is None:
-            STATE.detected = detect_mod.detect_all()
-        d = STATE.detected
-        g = d.gpu
-        lines = ["[b]Hardware[/b]"]
-        if d.gpus:
-            for gpu in d.gpus:
-                lines.append(
-                    f"  GPU {gpu.index}: {gpu.name or '?'}  "
-                    f"({gpu.vram_mb or '?'} MiB, sm_{gpu.cuda_arch or '?'})"
-                )
-        else:
-            lines.append("  GPU: none detected")
-        lines += [
-            f"  Driver: {g.driver_version or '-'}   CUDA(driver): {g.cuda_umd_version or '-'}",
-            f"  nvcc: {d.cuda.nvcc_version or 'not found'}  @ {d.cuda.nvcc_path or '-'}",
-            f"  CPU: {d.system.cpu_model or '-'}  ({d.system.cpu_cores} cores)",
-            f"  RAM: {d.system.ram_available_mb or '?'} / {d.system.ram_total_mb or '?'} MiB avail",
-            f"  Build deps: gcc {d.build.gcc_version or '?'}, "
-            f"cmake {'y' if d.build.cmake_present else 'n'}, "
-            f"openssl-dev {'y' if d.build.openssl_dev else 'n/?'}",
-        ] + [f"  WARNING: {warning}" for warning in g.warnings]
-        self.query_one("#hw", Static).update("\n".join(lines))
-
-    def refresh_gpu(self):
-        stats = manage.gpu_stats()
-        lines = ["[b]Live status[/b]"]
-        if stats:
-            for stat in stats:
-                lines.append(
-                    f"  GPU {stat.index}: {stat.used_mb}/{stat.total_mb} MiB, "
-                    f"util {stat.utilization}%"
-                )
-        else:
-            lines.append("  VRAM: n/a (no nvidia-smi)")
-        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
-            STATE.refresh_pool()
-            for instance, code in STATE.pool.health():
-                lines.append(
-                    f"  GPU {instance.gpu_index}: {instance.name} @ :{instance.port} "
-                    f"health={'OK' if code == 200 else code or 'down'}"
-                )
-            if not STATE.pool.instances:
-                lines.append("  concurrency pool: no instances assigned")
-        else:
-            models = STATE.client.list_models()
-            lines.append(
-                f"  llama-swap: {'reachable' if models else 'unreachable/empty'}"
-                f"  ({len(models)} models)"
-            )
-        self.query_one("#gpu", Static).update("\n".join(lines))
-
-    @on(Button.Pressed, "#refresh")
-    def _refresh(self):
-        self.refresh_hw()
-        self.refresh_gpu()
+    @on(Button.Pressed)
+    def _answer(self, event: Button.Pressed):
+        self.dismiss(event.button.id == "yes")
 
 
-# ----------------------------------------------------------------------------
-# Setup
-# ----------------------------------------------------------------------------
-class SetupScreen(Static):
+class AddModel(ModalScreen[dict | None]):
+    """Find a model, choose its settings. Returns them; the app does the work."""
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancel")]
+
+    def __init__(self):
+        super().__init__()
+        self.results: list[manage.HFGGUFFile] = []
+        self.source: str | None = None
+
     def compose(self) -> ComposeResult:
-        yield Label("Deployment mode (swap remains the default):")
-        yield Select(
-            [("Swap — one resident model", cfg.DeploymentMode.SWAP.value),
-             ("Concurrency — one server per GPU", cfg.DeploymentMode.CONCURRENCY.value)],
-            value=STATE.plan.mode.value, allow_blank=False, id="deploy-mode",
-        )
-        yield Label("Concurrency assignments (reassigning a GPU replaces its row):")
-        yield DataTable(id="instance-table")
-        with Horizontal():
-            yield Input(placeholder="GPU", id="i-gpu")
-            yield Input(placeholder="port (8081)", id="i-port")
-            yield Input(placeholder="model name", id="i-name")
-            yield Input(placeholder="/path/to/model.gguf", id="i-path")
-            yield Button("Assign", id="i-add")
-        yield Label("Dry-run touches nothing and prints the full plan.")
-        with Horizontal(id="setup-btns"):
-            yield Button("Dry-run", id="dry", variant="primary")
-            yield Button("INSTALL (live)", id="live", variant="error")
-        yield Log(id="setup-log", highlight=True)
+        with Vertical(classes="dialog wide"):
+            yield Label("Add a model", classes="title")
+            yield Input(placeholder="Search Hugging Face, or paste a link or /path/to/model.gguf", id="query")
+            yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
+            yield Static("Type a name such as Qwen3 4B and press Enter.", id="hint")
+            with Horizontal(id="options"):
+                yield Input(placeholder="name", id="name")
+                yield Input(str(cfg.DEFAULT_CTX), placeholder="context", id="ctx", type="integer")
+                if len(STATE.detected.gpus) > 1:
+                    yield Select([("All GPUs", -1)] + [(f"GPU {g.index}", g.index) for g in STATE.detected.gpus],
+                                 value=-1, allow_blank=False, id="gpu")
+                yield Checkbox("Speculative", id="spec", tooltip="Faster for code and edits; same answers")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Add", id="add", variant="primary", disabled=True)
 
     def on_mount(self):
-        table = self.query_one("#instance-table", DataTable)
-        table.add_columns("GPU", "model", "port", "path")
-        self._refresh_instances()
+        self.query_one("#results", DataTable).add_columns("Repository", "Type", "Size", "Runs on")
 
-    def _refresh_instances(self):
-        table = self.query_one("#instance-table", DataTable)
-        table.clear()
-        for instance in sorted(STATE.plan.instances, key=lambda item: item.gpu_index):
-            table.add_row(str(instance.gpu_index), instance.name, str(instance.port),
-                          instance.model.path)
+    def _hint(self, text: str):
+        self.query_one("#hint", Static).update(Text(text))
 
-    @on(Select.Changed, "#deploy-mode")
-    def _mode_changed(self, event: Select.Changed):
-        if event.value is not Select.NULL:
-            STATE.plan.mode = cfg.DeploymentMode(str(event.value))
-            STATE.refresh_pool()
+    def _choose(self, source: str, filename: str, note: str = ""):
+        self.source = source
+        self.query_one("#name", Input).value = manage.derive_model_name(filename)
+        self.query_one("#add", Button).disabled = False
+        self._hint(f"{filename}{note}")
 
-    @on(Button.Pressed, "#i-add")
-    def _assign_instance(self):
-        gpu_text = self.query_one("#i-gpu", Input).value.strip()
-        path = self.query_one("#i-path", Input).value.strip()
-        if not gpu_text.isdigit() or not path:
-            self.query_one("#setup-log", Log).write_line("assignment needs a GPU index and model path")
-            return
-        gpu_index = int(gpu_text)
-        port_text = self.query_one("#i-port", Input).value.strip()
-        port = int(port_text) if port_text.isdigit() else 8081 + gpu_index
-        name = self.query_one("#i-name", Input).value.strip() or manage.derive_model_name(Path(path).name)
-        model = cfg.ModelSpec(name=name, path=path, mtype=cfg.guess_model_type(path))
-        cfg.apply_concurrency_model_defaults(model)
+    @on(Input.Submitted, "#query")
+    def _search(self, event: Input.Submitted):
+        query = event.value.strip()
+        if Path(query).is_file():
+            self._choose(query, Path(query).name)
+            self.query_one("#name", Input).focus()
+        elif manage.is_gguf_url(query):
+            self._choose(query.replace("/blob/", "/resolve/"), manage.gguf_filename_from_url(query))
+            self.query_one("#name", Input).focus()
+        elif query.startswith("/"):
+            self._hint("There is no such file.")
+        elif query:
+            self._hint("Searching…")
+            self._find(query)
+
+    @work(thread=True, exclusive=True)
+    def _find(self, query: str):
         try:
-            estimated = (Path(path).stat().st_size + 1024 * 1024 - 1) // (1024 * 1024)
-        except OSError:
-            estimated = None
-        gpu_vram = None
-        if STATE.detected:
-            gpu_vram = next((gpu.vram_mb for gpu in STATE.detected.gpus
-                             if gpu.index == gpu_index), None)
-        instance = cfg.ConcurrencyInstance(
-            name=name, model=model, gpu_index=gpu_index, port=port,
-            estimated_model_mb=estimated, gpu_vram_mb=gpu_vram,
-        )
-        STATE.plan.instances = [item for item in STATE.plan.instances
-                                if item.gpu_index != gpu_index]
-        STATE.plan.instances.append(instance)
-        STATE.plan.mode = cfg.DeploymentMode.CONCURRENCY
-        self.query_one("#deploy-mode", Select).value = cfg.DeploymentMode.CONCURRENCY.value
-        STATE.refresh_pool()
-        self._refresh_instances()
+            found = manage.search_hf_gguf(query, limit=60)
+        except RuntimeError as error:
+            self.app.call_from_thread(self._hint, str(error))
+            return
+        self.app.call_from_thread(self._show, found)
 
-    @on(Button.Pressed, "#dry")
-    def _dry(self):
-        self._run_install(dry_run=True)
+    def _show(self, found: list[manage.HFGGUFFile]):
+        self.results = found
+        table = self.query_one("#results", DataTable)
+        table.clear()
+        for item in found:
+            fit = ops.fit_note(item.size_bytes, STATE.detected)
+            table.add_row(item.repo_id[:44], item.quantization, manage.format_file_size(item.size_bytes),
+                          Text(fit, {"GPU": GOOD, "GPU + RAM": WARN}.get(fit, BAD)))
+        self._hint(f"{len(found)} results. Choose one with the arrow keys and Enter." if found else "Nothing found.")
+        if found:
+            table.focus()
 
-    @on(Button.Pressed, "#live")
-    def _live(self):
-        self._run_install(dry_run=False)
+    @on(DataTable.RowSelected, "#results")
+    def _picked(self, event: DataTable.RowSelected):
+        item = self.results[event.cursor_row]
+        self._choose(item.url, item.filename, f", {manage.format_file_size(item.size_bytes)}")
+        self.query_one("#add", Button).focus()
 
-    @work(thread=True)
-    def _run_install(self, dry_run: bool):
-        log = self.query_one("#setup-log", Log)
-        self.app.call_from_thread(log.clear)
-        def emit(msg: str):
-            self.app.call_from_thread(log.write_line, msg)
-        if STATE.detected is None:
-            STATE.detected = detect_mod.detect_all()
-        # sync plan from detection
-        if STATE.detected.gpu.cuda_arch:
-            STATE.plan.cuda_arch = STATE.detected.gpu.cuda_arch
-        if STATE.detected.cuda.nvcc_path:
-            STATE.plan.nvcc_path = STATE.detected.cuda.nvcc_path
-        emit(f"{'DRY-RUN' if dry_run else 'LIVE INSTALL'} — {STATE.plan.mode.value} mode")
-        results = inst.run_install(STATE.plan, det=STATE.detected,
-                                   dry_run=dry_run, log=emit, stop_on_error=not dry_run)
-        emit("\n===== SUMMARY =====")
-        for r in results:
-            status = "SKIP" if r.skipped else ("OK" if r.ok else "FAIL")
-            emit(f"{r.name:18} [{status}] {r.message}")
+    @on(Button.Pressed, "#cancel")
+    def _cancel(self):
+        self.dismiss(None)
+
+    @on(Button.Pressed, "#add")
+    def _add(self):
+        gpu = self.query_one("#gpu", Select).value if self.query("#gpu") else -1
+        ctx = self.query_one("#ctx", Input).value
+        self.dismiss({"source": self.source, "name": self.query_one("#name", Input).value.strip(),
+                      "ctx": int(ctx) if ctx.isdigit() and int(ctx) > 0 else cfg.DEFAULT_CTX,
+                      "gpu": None if gpu == -1 else gpu, "speculative": self.query_one("#spec", Checkbox).value})
+
+
+# ----------------------------------------------------------------------------
+# Overview
+# ----------------------------------------------------------------------------
+class Overview(VerticalScroll):
+    def compose(self) -> ComposeResult:
+        yield Static(id="gpus", classes="card")
+        yield Static(id="service", classes="card")
+        yield Static(id="checks", classes="card")
+
+    def on_mount(self):
+        for name, title in (("gpus", "Machine"), ("service", "Models"), ("checks", "Health")):
+            self.query_one(f"#{name}").border_title = title
 
 
 # ----------------------------------------------------------------------------
 # Models
 # ----------------------------------------------------------------------------
-class ModelsScreen(Static):
+class ModelTable(DataTable):
+    BINDINGS = [Binding("enter", "select_cursor", "Load")]
+
+
+class Models(Vertical):
+    BINDINGS = [
+        Binding("a", "app.add_model", "Add"),
+        Binding("t", "app.tune_model", "Tune"),
+        Binding("d,delete", "app.remove_model", "Remove"),
+        Binding("c", "app.check_models", "Check all"),
+        Binding("u", "app.free_gpus", "Unload"),
+    ]
+
     def compose(self) -> ComposeResult:
-        yield Label("Configured models (from live llama-swap /v1/models)")
-        yield DataTable(id="model-table")
-        with Horizontal():
-            yield Button("Refresh", id="m-refresh", variant="primary")
-            yield Button("Health-check all", id="m-check")
-            yield Button("startpool", id="m-start")
-            yield Button("freegpu", id="m-free", variant="warning")
-            yield Button("clearvram", id="m-clear", variant="warning")
-        yield Label("Search Hugging Face for a model, then choose a GGUF file to download:")
-        with Horizontal():
-            yield Input(placeholder="Qwen3 4B, Gemma 3… or a direct GGUF URL", id="m-query")
-            yield Button("Search HF", id="m-search", variant="success")
-        yield Select([], prompt="Choose a GGUF result", id="m-result", disabled=True)
-        yield Log(id="m-log", highlight=True)
+        yield ModelTable(id="models", cursor_type="row", zebra_stripes=True)
+        yield Static(id="empty")
 
     def on_mount(self):
-        t = self.query_one("#model-table", DataTable)
-        t.add_columns("model", "health")
-        self.refresh_models()
+        self.query_one("#models", DataTable).add_columns("", "Model", "Size", "Context", "In RAM", "GPU")
 
-    def refresh_models(self):
-        t = self.query_one("#model-table", DataTable)
-        t.clear()
-        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
-            STATE.refresh_pool()
-            for instance, code in STATE.pool.health():
-                t.add_row(f"gpu{instance.gpu_index}: {instance.name} :{instance.port}",
-                          "OK" if code == 200 else str(code or "down"))
-        else:
-            for m in STATE.client.list_models():
-                t.add_row(m, "?")
+    @on(DataTable.RowSelected, "#models")
+    def _enter(self):
+        self.app.action_load_model()
 
-    @on(Button.Pressed, "#m-refresh")
-    def _r(self):
-        self.refresh_models()
+    def selected(self) -> str | None:
+        table = self.query_one("#models", DataTable)
+        return str(table.get_row_at(table.cursor_row)[1]) if table.is_valid_row_index(table.cursor_row) else None
 
-    @on(Button.Pressed, "#m-free")
-    def _free(self):
-        self.query_one("#m-log", Log).write_line(manage.freegpu(STATE.manager))
-
-    @on(Button.Pressed, "#m-start")
-    def _start(self):
-        log = self.query_one("#m-log", Log)
-        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
-            log.write_line(manage.startpool(STATE.pool))
-        else:
-            log.write_line("startpool is only used in concurrency mode")
-
-    @on(Button.Pressed, "#m-clear")
-    def _clear(self):
-        self.query_one("#m-log", Log).write_line(manage.clearvram(STATE.manager))
-
-    @on(Button.Pressed, "#m-check")
-    def _check(self):
-        self._do_check()
-
-    @work(thread=True)
-    def _do_check(self):
-        log = self.query_one("#m-log", Log)
-        self.app.call_from_thread(log.write_line, "health-checking all models…")
-        for name, code in manage.modelcheck(STATE.manager):
-            mark = "OK" if code == 200 else f"FAIL({code})"
-            self.app.call_from_thread(log.write_line, f"  {name}: {mark}")
-
-    @on(Button.Pressed, "#m-search")
-    def _search(self):
-        if self.query_one("#m-search", Button).disabled:
-            return
-        query = self.query_one("#m-query", Input).value.strip()
-        if not query:
-            return
-        if manage.is_gguf_url(query):
-            self._do_add(query)
-            return
-        self.query_one("#m-search", Button).disabled = True
-        select = self.query_one("#m-result", Select)
-        select.set_options([])
-        select.disabled = True
-        self._do_search(query)
-
-    @on(Input.Submitted, "#m-query")
-    def _submit_search(self):
-        self._search()
-
-    @work(thread=True)
-    def _do_search(self, query: str):
-        log = self.query_one("#m-log", Log)
-        self.app.call_from_thread(log.write_line, f"searching Hugging Face for '{query}'…")
-        try:
-            results = manage.search_hf_gguf(query)
-        except RuntimeError as error:
-            self.app.call_from_thread(self._show_search_error, str(error))
-            return
-        self.app.call_from_thread(self._show_search_results, results)
-
-    def _show_search_error(self, message: str):
-        self.query_one("#m-search", Button).disabled = False
-        self.query_one("#m-log", Log).write_line(f"search failed: {message}")
-
-    def _show_search_results(self, results: list[manage.HFGGUFFile]):
-        button = self.query_one("#m-search", Button)
-        select = self.query_one("#m-result", Select)
-        button.disabled = False
-        select.set_options([(result.display_label, result.url) for result in results])
-        select.disabled = not results
-        log = self.query_one("#m-log", Log)
-        if results:
-            log.write_line(f"found {len(results)} GGUF options; choose one to download")
-        else:
-            log.write_line("no standalone public GGUF files found")
-
-    @on(Select.Changed, "#m-result")
-    def _select_result(self, event: Select.Changed):
-        if event.value is Select.NULL:
-            return
-        self.query_one("#m-result", Select).disabled = True
-        self._do_add(str(event.value))
-
-    @work(thread=True)
-    def _do_add(self, url: str):
-        log = self.query_one("#m-log", Log)
-        def emit(msg): self.app.call_from_thread(log.write_line, msg)
-        filename = manage.gguf_filename_from_url(url)
-        name = manage.derive_model_name(filename)
-        emit(f"model name -> {name}")
-        path = manage.download_gguf(url, STATE.plan.models_dir, log=emit,
-                                    dry_run=False)
-        if not path:
-            emit("download failed"); return
-        if not manage.verify_gguf_header(path):
-            emit("WARNING: file does not start with GGUF magic — may be corrupt")
-        if STATE.plan.mode == cfg.DeploymentMode.CONCURRENCY:
-            emit(f"downloaded -> {path}; assign it to a GPU in Setup")
-            return
-        mtype = cfg.guess_model_type(filename)
-        vram = STATE.detected.gpu.vram_mb if STATE.detected and STATE.detected.gpu.present else None
-        spec = cfg.ModelSpec(name=name, path=path, mtype=mtype)
-        cfg.apply_type_defaults(spec, vram)
-        ok = manage.add_model_to_config(STATE.plan.config_path, spec,
-                                        STATE.plan.server_bin, log=emit)
-        if ok:
-            emit("restart llama-swap to pick it up: systemctl restart llama-swap")
-            self.app.call_from_thread(self.refresh_models)
+    def show(self, rows: list[ops.ModelRow], states: dict[str, str]):
+        table = self.query_one("#models", DataTable)
+        keep, scroll = table.cursor_row, table.scroll_y
+        table.clear()
+        for row in rows:
+            status = states.get(row.name, "")
+            mark = Text("●", GOOD) if status == "ready" else Text("◌", WARN) if status else Text(" ")
+            table.add_row(mark, row.name, manage.format_file_size(row.size_bytes) if row.size_bytes else Text("–", DIM),
+                          row.ctx or Text("–", DIM), row.n_cpu_moe or Text("–", DIM), row.gpu or Text("all", DIM))
+        table.move_cursor(row=min(keep, max(0, len(rows) - 1)), animate=False)
+        table.scroll_to(y=scroll, animate=False)
+        self.query_one("#empty", Static).update("" if rows else "No models yet. Press a to add one.")
 
 
 # ----------------------------------------------------------------------------
-# Tuner
+# Setup
 # ----------------------------------------------------------------------------
-class TunerScreen(Static):
+class Setup(VerticalScroll):
+    BINDINGS = [Binding("p", "app.plan", "Show plan"), Binding("i", "app.install", "Install"),
+                Binding("z", "app.undo", "Undo last change")]
+
     def compose(self) -> ComposeResult:
-        yield Label("Auto-tune --n-cpu-moe for a MoE model (probes VRAM live). "
-                    "Needs the model downloaded and a GPU.")
-        with Horizontal():
-            yield Input(placeholder="/mnt/data/models/…gguf", id="t-path")
-            yield Input(placeholder="ctx (16384)", id="t-ctx")
-            yield Input(placeholder="GPU (0)", id="t-gpu")
-            yield Button("Tune", id="t-run", variant="primary")
-        yield Log(id="t-log", highlight=True)
+        yield Static(id="about", classes="card")
+        with Horizontal(classes="buttons"):
+            yield Button("Show plan (p)", id="plan")
+            yield Button("Install (i)", id="install", variant="primary")
+            yield Button("Undo last change (z)", id="undo")
+        yield Select([("Load models on demand with llama-swap", "swap"),
+                      ("Keep one model loaded on each GPU", "concurrency")],
+                     value=STATE.plan.mode.value, allow_blank=False, id="mode")
+        with Vertical(id="instances"):
+            yield DataTable(id="instance-table", cursor_type="row")
+            with Horizontal():
+                yield Input(placeholder="GPU", id="i-gpu", type="integer")
+                yield Input(placeholder="/path/to/model.gguf", id="i-path")
+                yield Button("Assign", id="assign")
 
-    @on(Button.Pressed, "#t-run")
-    def _run(self):
-        path = self.query_one("#t-path", Input).value.strip()
-        ctx = self.query_one("#t-ctx", Input).value.strip()
-        gpu = self.query_one("#t-gpu", Input).value.strip()
-        if path:
-            self._do_tune(path, int(ctx) if ctx.isdigit() else 16384,
-                          int(gpu) if gpu.isdigit() else 0)
+    def on_mount(self):
+        self.query_one("#about").border_title = "This machine"
+        self.query_one("#instance-table", DataTable).add_columns("GPU", "Model", "Port", "File")
+        self.refresh_instances()
 
-    @work(thread=True)
-    def _do_tune(self, path: str, ctx: int, gpu_index: int):
-        log = self.query_one("#t-log", Log)
-        def emit(msg): self.app.call_from_thread(log.write_line, msg)
-        vram = manage.gpu_mem_total_mb(gpu_index)
-        res = manage.tune_moe(path, STATE.plan.server_bin, ctx=ctx,
-                              vram_budget_mb=vram, log=emit, dry_run=False,
-                              gpu_index=gpu_index)
-        if res:
-            emit(f"\nBEST: --n-cpu-moe {res.n_cpu_moe}  "
-                 f"(vram_used={res.vram_used_mb}MiB)  {res.note}")
+    def refresh_instances(self):
+        self.query_one("#instances").display = STATE.concurrency
+        table = self.query_one("#instance-table", DataTable)
+        table.clear()
+        for item in sorted(STATE.plan.instances, key=lambda i: i.gpu_index):
+            table.add_row(str(item.gpu_index), item.name, str(item.port), item.model.path)
+
+    @on(Select.Changed, "#mode")
+    def _mode(self, event: Select.Changed):
+        STATE.plan.mode = cfg.DeploymentMode(str(event.value))
+        self.refresh_instances()
+
+    @on(Button.Pressed, "#assign")
+    @on(Input.Submitted, "#i-path")
+    def _assign(self):
+        gpu, path = self.query_one("#i-gpu", Input).value, self.query_one("#i-path", Input).value.strip()
+        if not gpu.isdigit() or int(gpu) not in [g.index for g in STATE.detected.gpus]:
+            self.app.notify("Enter the number of one of this machine's GPUs.", severity="error")
+        elif not Path(path).is_file():
+            self.app.notify(f"There is no file {path}", severity="error")
         else:
-            emit("no fit found — model may be too large even fully offloaded")
+            item = cfg.make_instance(int(gpu), 8081 + int(gpu), manage.derive_model_name(Path(path).name), path)
+            item.gpu_vram_mb = next(g.vram_mb for g in STATE.detected.gpus if g.index == int(gpu))
+            STATE.plan.instances = [i for i in STATE.plan.instances if i.gpu_index != int(gpu)] + [item]
+            self.refresh_instances()
+
+    @on(Button.Pressed)
+    def _button(self, event: Button.Pressed):
+        action = {"plan": self.app.action_plan, "install": self.app.action_install, "undo": self.app.action_undo}
+        if event.button.id in action:
+            action[event.button.id]()
 
 
 # ----------------------------------------------------------------------------
-# Main app
+# App
 # ----------------------------------------------------------------------------
 class LlamactlApp(App):
     TITLE = "llamactl"
-    SUB_TITLE = "local llama-swap manager"
     CSS = """
-    Screen { layout: vertical; }
-    #hw, #gpu { padding: 1 2; border: round $primary; margin: 1 2; }
-    #setup-log, #m-log, #t-log { height: 1fr; border: round $accent; margin: 1 2; }
-    DataTable { height: auto; max-height: 15; margin: 1 2; }
-    Horizontal { height: auto; }
-    Button { margin: 1 1; }
-    Input, Select { margin: 1 1; width: 1fr; }
-    Label { margin: 1 2; }
+    #bar { height: 1; background: $panel; padding: 0 1; }
+    TabbedContent { height: 1fr; }
+    TabPane { padding: 0 1; }
+    .card { height: auto; border: round $panel; border-title-color: $primary; padding: 0 1; }
+    Models, #models { height: 1fr; }
+    #models, #results { background: $background; }
+    #empty { height: auto; color: $text-muted; padding: 0 1; }
+    #log { height: 7; border-top: solid $panel; background: $surface; padding: 0 1; border-title-color: $primary; }
+    #log.big { height: 65%; }
+    #mode { margin-top: 1; }
+    #instances { height: auto; }
+    #instances Horizontal { height: auto; }
+    #i-gpu { width: 12; }
+    #i-path { width: 1fr; }
+    #instance-table { height: auto; max-height: 8; }
+    .buttons { height: auto; }
+    .buttons Button { margin-right: 1; }
+    ModalScreen { align: center middle; background: $background 60%; }
+    .dialog { width: 72; max-width: 95%; height: auto; max-height: 95%; border: round $primary;
+              background: $surface; padding: 0 2; }
+    .dialog.wide { width: 100; }
+    .dialog .buttons { margin-top: 1; align-horizontal: right; }
+    .title { text-style: bold; color: $primary; }
+    #results { height: 1fr; min-height: 5; max-height: 16; }
+    #hint { color: $text-muted; height: auto; }
+    #options { height: auto; }
+    #options Input { width: 1fr; }
+    #options #ctx { width: 14; }
+    #options #gpu { width: 18; }
     """
-    BINDINGS = [("q", "quit", "Quit"), ("r", "refresh", "Refresh")]
+    BINDINGS = [
+        Binding("1", "tab('overview')", "Overview", show=False),
+        Binding("2", "tab('models-tab')", "Models", show=False),
+        Binding("3", "tab('setup')", "Setup", show=False),
+        Binding("l", "big_log", "Log"), Binding("r", "refresh", "Refresh"), Binding("q", "quit", "Quit"),
+    ]
+    ENABLE_COMMAND_PALETTE = False
+
+    def __init__(self):
+        super().__init__()
+        self.job: str | None = None
+        self.rows: list[ops.ModelRow] = []
 
     def compose(self) -> ComposeResult:
-        yield Header()
-        with TabbedContent(initial="tab-dash"):
-            with TabPane("Dashboard", id="tab-dash"):
-                yield Dashboard()
-            with TabPane("Setup", id="tab-setup"):
-                yield SetupScreen()
-            with TabPane("Models", id="tab-models"):
-                yield ModelsScreen()
-            with TabPane("Tuner", id="tab-tuner"):
-                yield TunerScreen()
+        yield Static(id="bar")
+        with TabbedContent(initial="overview"):
+            with TabPane("1 Overview", id="overview"):
+                yield Overview()
+            with TabPane("2 Models", id="models-tab"):
+                yield Models()
+            with TabPane("3 Setup", id="setup"):
+                yield Setup()
+        yield RichLog(id="log", wrap=True, min_width=20, max_lines=5000)
         yield Footer()
 
-    def action_refresh(self):
+    def on_mount(self):
+        self.register_theme(THEME)
+        self.theme = "llamactl"
+        self.query_one("#log").border_title = "Activity"
+        self.log_line("Ready. Keys are listed at the bottom; l enlarges this log.")
+        self.show_machine()
+        self.poll()
+        self.set_interval(3, self.poll)
+
+    # ---- log and jobs
+    def log_line(self, message: str):
+        style = (BAD if any(w in message for w in ("[FAILED]", "[PROBLEM]", "failed:", "FAILED")) else
+                 WARN if "WARNING" in message else DIM if message.startswith(("[DRY]", "$ ", "  …")) else "")
+        self.query_one("#log", RichLog).write(Text(message, style))
+
+    def start(self, name: str, work_to_do) -> None:
+        """Run one job in the background; work_to_do gets a function that writes to the log."""
+        if self.job:
+            self.notify(f"Still busy: {self.job}", severity="warning")
+            return
+        self.job = name
+        self.update_bar()
+        self._run_job(name, work_to_do)
+
+    @work(thread=True, group="job", exit_on_error=False)
+    def _run_job(self, name: str, work_to_do):
+        def emit(message: str):
+            self.call_from_thread(self.log_line, str(message))
         try:
-            self.query_one(Dashboard).refresh_gpu()
-        except Exception:
-            pass
+            work_to_do(emit)
+        except (OSError, ValueError, RuntimeError) as error:
+            emit(f"{name} failed: {error}")
+        finally:
+            self.job = None
+            if self.is_running:
+                self.call_from_thread(self.poll)
+
+    def ask(self, question: str, yes: str = "Yes") -> bool:
+        """Ask from inside a job and wait for the answer."""
+        done, answer = threading.Event(), [False]
+
+        def answered(value: bool | None):
+            answer[0] = bool(value)
+            done.set()
+        self.call_from_thread(self.push_screen, Confirm(question, yes), answered)
+        done.wait()
+        return answer[0]
+
+    def root(self) -> bool:
+        if os.geteuid() == 0:
+            return True
+        self.notify("Start llamactl with sudo to change things.", severity="error")
+        return False
+
+    # ---- live information
+    def update_bar(self, code: int | None = None, count: int = 0):
+        if code is not None:
+            self._bar = (code, count)
+        code, count = getattr(self, "_bar", (0, 0))
+        if STATE.concurrency:
+            service = Text(f"{len(STATE.plan.instances)} GPU instance(s)")
+        elif code == 200:
+            service = Text("● ", GOOD) + Text(f"llama-swap, {count} models")
+        elif code in (401, 403):
+            service = Text("● ", WARN) + Text("llama-swap, key needed (use sudo)")
+        else:
+            service = Text("○ ", BAD) + Text("llama-swap not running")
+        text = Text.assemble(("llamactl ", f"bold {THEME.primary}"), (f"{__version__}  ", DIM),
+                             f"{socket.gethostname()}  ", service)
+        if self.job:
+            text += Text(f"   working: {self.job}", WARN)
+        self.query_one("#bar", Static).update(text)
+
+    @work(thread=True, exclusive=True, group="poll")
+    def poll(self):
+        gpus = manage.gpu_stats()
+        memory = detect_mod.detect_system()
+        client = ops.client_for(STATE.plan)
+        if isinstance(client, manage.ServerPool):
+            code, names = 200, []
+            states = {i.name: {200: "ready", 503: "loading"}.get(c, "") for i, c in client.health()}
+        else:
+            code, names = client.models_status()
+            states = {str(m.get("model")): str(m.get("state")) for m in client.running() or []} if code == 200 else {}
+        try:
+            rows = ops.model_rows(STATE.plan)
+        except (OSError, ValueError):
+            rows = [ops.ModelRow(name, server=False) for name in names]
+        if self.is_running:
+            self.call_from_thread(self._show_live, gpus, memory, code, rows, states)
+
+    def _show_live(self, gpus, memory, code, rows, states):
+        if not self.query("#bar"):
+            return                      # the app is closing
+        names = {g.index: (g.name or "GPU").replace("NVIDIA ", "").replace("GeForce ", "") for g in STATE.detected.gpus}
+        lines = []
+        for gpu in gpus:
+            lines.append(Text(f"GPU {gpu.index}  {names.get(gpu.index, ''):<14.14}  ") + bar(gpu.used_mb, gpu.total_mb)
+                         + Text(f"  {gigabytes(gpu.used_mb)} / {gigabytes(gpu.total_mb)} GB")
+                         + Text(f"  {gpu.utilization if gpu.utilization is not None else '?'}% busy", DIM))
+        if not gpus:
+            lines.append(Text("No NVIDIA GPU found", BAD))
+        used = (memory.ram_total_mb or 0) - (memory.ram_available_mb or 0)
+        lines.append(Text(f"{'RAM':<22} ") + bar(used, memory.ram_total_mb)
+                     + Text(f"  {gigabytes(used)} / {gigabytes(memory.ram_total_mb)} GB"))
+        self.query_one("#gpus", Static).update(Text("\n").join(lines))
+
+        self.rows = rows
+        active = [(name, status) for name, status in states.items() if status]
+        text = Text.assemble(("Loaded      ", DIM))
+        if active:
+            for i, (name, status) in enumerate(active):
+                text += Text(", " if i else "") + Text(name, f"bold {GOOD if status == 'ready' else WARN}")
+                text += Text("" if status == "ready" else f" ({status})", DIM)
+        else:
+            text += Text("nothing; models load when they are asked for" if not STATE.concurrency else "nothing")
+        text += Text.assemble(("\nConfigured  ", DIM), f"{len(rows)} models")
+        if not STATE.concurrency:
+            text += Text.assemble(("\nAddress     ", DIM), f"{STATE.plan.swap_url}/v1")
+        self.query_one("#service", Static).update(text)
+        self.query_one(Models).show(rows, states)
+        self.update_bar(code, len(rows))
+
+    def show_machine(self):
+        checks = inst.check(STATE.plan, STATE.detected)
+        lines = [Text("✗ ", BAD) + Text(t) for t in checks.problems] + [Text("! ", WARN) + Text(t) for t in checks.warnings]
+        self.query_one("#checks", Static).update(
+            Text("\n").join(lines) if lines else Text("✓ ", GOOD) + Text("No problems found"))
+        d, plan = STATE.detected, STATE.plan
+        cuda = f"{d.cuda.nvcc_version} ({d.cuda.nvcc_path})" if d.cuda.nvcc_present else "no compiler"
+        stack = (f"{d.stack.unit or 'llama-swap'}, kept as it is" if d.stack.present else "not installed yet")
+        about = Text()
+        for i, (label, value) in enumerate((
+                ("System", f"{d.system.os_name or 'unknown'}, driver {d.gpu.driver_version or 'none'}"),
+                ("CUDA", cuda), ("llama-swap", stack), ("Engine", plan.server_bin), ("Models", plan.models_dir))):
+            about += Text("\n" if i else "") + Text(f"{label:<12}", DIM) + Text(value)
+        self.query_one("#about", Static).update(about)
+        self.query_one(Setup).refresh_instances()
+
+    # ---- general actions
+    def action_tab(self, name: str):
+        self.query_one(TabbedContent).active = name
+
+    @on(TabbedContent.TabActivated)
+    def _tab_shown(self, event: TabbedContent.TabActivated):
+        target = {"overview": Overview, "models-tab": "#models", "setup": "#plan"}.get(event.pane.id or "")
+        if target:
+            self.query_one(target).focus()
+
+    def action_big_log(self):
+        self.query_one("#log").toggle_class("big")
+
+    def action_refresh(self):
+        self.start("checking the machine", lambda emit: (STATE.load(STATE.plan.mode.value),
+                                                         self.call_from_thread(self.show_machine)))
+
+    async def action_quit(self):
+        if self.job:
+            self.notify(f"Still busy: {self.job}. Wait until it has finished.", severity="warning")
+        else:
+            self.exit()
+
+    # ---- model actions
+    def _row(self) -> ops.ModelRow | None:
+        name = self.query_one(Models).selected()
+        return next((r for r in self.rows if r.name == name), None)
+
+    def _swap_only(self) -> bool:
+        if STATE.concurrency:
+            self.notify("Each GPU has its own fixed model here; change it in Setup.", severity="warning")
+        return not STATE.concurrency
+
+    def _save(self, emit, change) -> bool:
+        """Change the config, after warning about what it interrupts."""
+        warning = ops.reload_warning(STATE.plan, STATE.detected)
+        if warning and not self.ask(f"{warning}\n\nContinue?", "Continue"):
+            emit("not saved")
+            return False
+        plan = STATE.plan
+        if not change(swap_bin=plan.swap_bin, env_file=plan.env_file, log=emit):
+            return False
+        if STATE.detected.stack.active and not STATE.detected.stack.watch_config:
+            emit(f"llama-swap sees this after a restart: systemctl restart {plan.swap_unit}")
+        return True
+
+    def action_add_model(self):
+        if self._swap_only() and self.root():
+            self.push_screen(AddModel(), lambda choice: self._add(choice) if choice else None)
+
+    def _add(self, choice: dict):
+        def job(emit):
+            source, plan = choice["source"], STATE.plan
+            path = str(Path(source).resolve()) if Path(source).is_file() else \
+                manage.download_gguf(source, plan.models_dir, log=emit)
+            if not path:
+                return
+            spec = ops.make_spec(STATE.detected, path, choice["name"], choice["ctx"], choice["gpu"],
+                                 speculative=choice["speculative"])
+            features = cfg.server_features(plan.server_bin)
+            if self._save(emit, lambda **k: swapconfig.add_model(plan.config_path, spec, plan.server_bin, features, **k)) \
+                    and spec.n_cpu_moe:
+                emit("Part of this model runs from RAM. Select it and press t to find its fastest setting.")
+        self.start(f"adding {choice['name']}", job)
+
+    def action_remove_model(self):
+        row = self._row()
+        if not row or not self._swap_only() or not self.root():
+            return
+
+        def answered(yes: bool | None):
+            if yes:
+                self.start(f"removing {row.name}", lambda emit: self._save(
+                    emit, lambda **k: swapconfig.remove_model(STATE.plan.config_path, row.name, **k)))
+        self.push_screen(Confirm(f"Remove {row.name} from the config? Its file is kept.", "Remove"), answered)
+
+    def action_load_model(self):
+        row = self._row()
+        if not row:
+            return
+
+        def job(emit):
+            emit(f"loading {row.name}…")
+            started, client = time.monotonic(), ops.client_for(STATE.plan)
+            if isinstance(client, manage.ServerPool):
+                client = next(i.client for i in client.instances if i.name == row.name)
+            code = client.ping_model(row.name)
+            emit(f"{row.name} answered after {time.monotonic() - started:.0f} s" if code == 200
+                 else f"{row.name} FAILED (HTTP {code})")
+
+        loaded = [n for n in ops.loaded_models(STATE.plan) if n != row.name]
+        if loaded and not STATE.concurrency:
+            self.push_screen(Confirm(f"Load {row.name}? This may unload {', '.join(loaded)}.", "Load"),
+                             lambda yes: self.start(f"loading {row.name}", job) if yes else None)
+        else:
+            self.start(f"loading {row.name}", job)
+
+    def action_check_models(self):
+        def job(emit):
+            client = ops.client_for(STATE.plan)
+            targets = ([(i.name, i.client) for i in client.instances] if isinstance(client, manage.ServerPool)
+                       else [(row.name, client) for row in self.rows])
+            for name, target in targets:
+                code = target.ping_model(name)
+                emit(f"  {name}: {'ok' if code == 200 else f'FAILED (HTTP {code})'}")
+        self.push_screen(Confirm(f"Load all {len(self.rows)} models one after another? This unloads what is running now "
+                                 "and can take a while.", "Check"),
+                         lambda yes: self.start("checking models", job) if yes else None)
+
+    def action_free_gpus(self):
+        self.push_screen(Confirm("Unload everything from the GPUs? This cuts off answers in progress.", "Unload"),
+                         lambda yes: self.start("unloading", lambda emit: emit(manage.freegpu(ops.client_for(STATE.plan))))
+                         if yes else None)
+
+    def action_tune_model(self):
+        row = self._row()
+        if not row or not self._swap_only() or not self.root():
+            return
+        if not row.server:
+            self.notify(f"{row.name} does not run llama-server, so llamactl can't tune it.", severity="warning")
+            return
+
+        def job(emit):
+            plan = STATE.plan
+            entry = swapconfig.load(plan.config_path)["models"][row.name]
+            command, path = manage.server_command(str(entry["cmd"]))
+            env = dict(str(e).split("=", 1) for e in entry.get("env") or [] if "=" in str(e))
+            loaded = ops.loaded_models(plan)
+            if loaded:
+                manage.freegpu(ops.client_for(plan))
+            gpu = int(row.gpu) if row.gpu.isdigit() else 0
+            best = manage.tune_moe(path, plan.server_bin, gpu_index=gpu, log=emit, command=command, env=env)
+            if not best:
+                return
+            result = f"{best.n_cpu_moe} layers in RAM: {best.tokens_per_sec or 0:.1f} tokens/s, {best.free_mb} MiB free"
+            emit(f"best: {result}")
+            if self.ask(f"Best setting for {row.name}:\n{result}\n\nSave it?", "Save"):
+                self._save(emit, lambda **k: swapconfig.set_n_cpu_moe(plan.config_path, row.name, best.n_cpu_moe, **k))
+        self.push_screen(Confirm(f"Tune {row.name}? This unloads the GPU and loads the model several times.", "Tune"),
+                         lambda yes: self.start(f"tuning {row.name}", job) if yes else None)
+
+    # ---- setup actions
+    def _install(self, dry_run: bool):
+        def job(emit):
+            mode, instances = STATE.plan.mode, STATE.plan.instances
+            STATE.detected = detect_mod.detect_all()
+            STATE.plan = inst.build_plan(STATE.detected, mode=mode, instances=instances)
+            results = inst.run_install(STATE.plan, STATE.detected, dry_run=dry_run, log=emit)
+            if all(r.ok for r in results):
+                emit("This is only the plan; nothing was changed." if dry_run else "Installed.")
+            if not dry_run:
+                STATE.load(mode.value)
+            self.call_from_thread(self.show_machine)
+        self.query_one("#log").add_class("big")
+        self.start("planning" if dry_run else "installing", job)
+
+    def action_plan(self):
+        self._install(dry_run=True)
+
+    def action_install(self):
+        if self.root():
+            self.push_screen(Confirm("Install on this machine? Look at the plan first (p).\n\nOver an unreliable "
+                                     "connection, quit and run `sudo llamactl install` instead: that keeps going if "
+                                     "the connection drops.", "Install"),
+                             lambda yes: self._install(dry_run=False) if yes else None)
+
+    def action_undo(self):
+        run = next((r for r in state.runs() if not r.get("rolled_back") and r.get("changes")), None)
+        if not run:
+            self.notify("There is nothing to undo.")
+        elif self.root():
+            warning = ops.reload_warning(STATE.plan, STATE.detected)
+            self.push_screen(Confirm(f"Undo this: {run['title']}?" + (f"\n\n{warning}" if warning else ""), "Undo"),
+                             lambda yes: self.start("undoing", lambda emit: state.rollback(log=emit)) if yes else None)
 
 
-async def screenshot_all(out_dir: str, mode: str = "swap") -> list[str]:
-    """
-    Render each tab to an SVG without needing a live terminal. Used by
-    `llamactl screenshot`. Populates real detected hardware first.
-    """
-    from pathlib import Path
+async def screenshot_all(out_dir: str, mode: str | None = None, size: tuple[int, int] = (100, 30)) -> list[str]:
+    """Save each tab as an SVG image, without a real terminal."""
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    if STATE.detected is None:
-        STATE.detected = detect_mod.detect_all()
-    STATE.plan.mode = cfg.DeploymentMode(mode)
+    STATE.load(mode)
     written: list[str] = []
     app = LlamactlApp()
-    async with app.run_test(size=(110, 34)) as pilot:
-        await pilot.pause()
-        for tab, label in [("tab-dash", "1-dashboard"), ("tab-setup", "2-setup"),
-                           ("tab-models", "3-models"), ("tab-tuner", "4-tuner")]:
-            app.query_one("TabbedContent").active = tab
-            await pilot.pause()
-            await pilot.pause()
-            path = str(Path(out_dir) / f"{label}.svg")
+    async with app.run_test(size=size) as pilot:
+        for number, tab in enumerate(("overview", "models-tab", "setup"), 1):
+            app.action_tab(tab)
+            await pilot.pause(1.5)
+            path = str(Path(out_dir) / f"{number}-{tab.removesuffix('-tab')}.svg")
             app.save_screenshot(path)
             written.append(path)
     return written
 
 
-def main(mode: str = "swap"):
-    STATE.plan.mode = cfg.DeploymentMode(mode)
+def main(mode: str | None = None):
+    STATE.load(mode)
     LlamactlApp().run()
-
-
-if __name__ == "__main__":
-    main()

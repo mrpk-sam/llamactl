@@ -13,6 +13,7 @@ import os
 import re
 import shutil
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 
@@ -84,6 +85,35 @@ class CUDAToolkit:
     nvcc_present: bool = False
     nvcc_version: str | None = None     # e.g. "13.3"
     nvcc_path: str | None = None
+    supports_gpus: bool | None = None   # can this nvcc build for every GPU here?
+    rejected: list[str] = field(default_factory=list)  # toolkits that cannot
+
+
+@dataclass
+class ExistingStack:
+    """A llama-swap that is already on this machine. llamactl adopts it as is."""
+    unit: str | None = None             # e.g. "llama-swap.service"
+    active: bool = False
+    container: bool = False             # runs in Docker/Podman: API use only
+    pid: int | None = None
+    swap_bin: str | None = None
+    config_path: str | None = None
+    env_file: str | None = None
+    listen: str | None = None
+    watch_config: bool = False
+    server_bin: str | None = None       # the llama-server most entries use
+    models: int = 0
+
+    @property
+    def present(self) -> bool:
+        return bool(self.unit or self.pid)
+
+
+@dataclass
+class GPUProcess:
+    pid: int
+    name: str
+    used_mb: int | None = None
 
 
 @dataclass
@@ -92,6 +122,10 @@ class SystemInfo:
     cpu_cores: int | None = None
     ram_total_mb: int | None = None
     ram_available_mb: int | None = None
+    os_id: str | None = None
+    os_name: str | None = None
+    machine: str | None = None
+    systemd: bool = False
 
 
 @dataclass
@@ -109,6 +143,8 @@ class Detected:
     cuda: CUDAToolkit = field(default_factory=CUDAToolkit)
     system: SystemInfo = field(default_factory=SystemInfo)
     build: BuildEnv = field(default_factory=BuildEnv)
+    stack: ExistingStack = field(default_factory=ExistingStack)
+    gpu_processes: list[GPUProcess] = field(default_factory=list)
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -189,7 +225,7 @@ def detect_gpu() -> GPUInfo:
     # CUDA version the driver supports (from nvidia-smi header)
     smi = _run(["nvidia-smi"])
     if smi:
-        m = re.search(r"CUDA Version:\s*([\d.]+)", smi)
+        m = re.search(r"CUDA(?: UMD)? Version:\s*([\d.]+)", smi)
         if m:
             info.cuda_umd_version = m.group(1)
 
@@ -197,30 +233,199 @@ def detect_gpu() -> GPUInfo:
 
 
 # --- CUDA toolkit ------------------------------------------------------------
-def detect_cuda_toolkit() -> CUDAToolkit:
-    ck = CUDAToolkit()
-    # Prefer /usr/local/cuda/bin/nvcc over a system one (the dual-toolkit trap)
-    candidates = ["/usr/local/cuda/bin/nvcc"]
+def nvcc_candidates() -> list[str]:
+    """Every nvcc worth trying, in order of preference, without duplicates."""
+    found = ["/usr/local/cuda/bin/nvcc"]
+    found += sorted((str(p) for p in Path("/usr/local").glob("cuda-*/bin/nvcc")), reverse=True)
     which = shutil.which("nvcc")
     if which:
-        candidates.append(which)
+        found.append(which)
+    found.append("/usr/bin/nvcc")
+    found += sorted(str(p) for p in Path("/usr/local/lib/llama.cpp").glob("cuda-*/bin/nvcc"))  # --install-cuda
+    result, seen = [], set()
+    for path in found:
+        if not Path(path).exists():
+            continue
+        real = os.path.realpath(path)
+        if real not in seen:
+            seen.add(real)
+            result.append(path)
+    return result
 
-    for path in candidates:
-        if Path(path).exists():
-            v = _run([path, "--version"])
-            if v:
-                ck.nvcc_present = True
-                ck.nvcc_path = path
-                m = re.search(r"release\s+([\d.]+)", v)
-                if m:
-                    ck.nvcc_version = m.group(1)
-                break
-    return ck
+
+def nvcc_supports(path: str, arches: list[str]) -> bool | None:
+    """Can this nvcc compile for all of these architectures? None if it won't say."""
+    listed = _run([path, "--list-gpu-arch"])
+    if not listed:
+        return None
+    known = set(re.findall(r"compute_(\d+)", listed))
+    return all(arch in known for arch in arches)
+
+
+def detect_cuda_toolkit(arches: list[str] | None = None) -> CUDAToolkit:
+    """
+    Pick an nvcc that can build for the GPUs in this machine. A box can have two
+    toolkits (CUDA 13 cannot build for Pascal, CUDA 12 can), so the first one
+    found is not always the right one.
+    """
+    arches = [arch for arch in (arches or []) if arch]
+    fallback: CUDAToolkit | None = None
+    rejected: list[str] = []
+    for path in nvcc_candidates():
+        out = _run([path, "--version"])
+        if not out:
+            continue
+        match = re.search(r"release\s+([\d.]+)", out)
+        toolkit = CUDAToolkit(True, match.group(1) if match else None, path)
+        toolkit.supports_gpus = nvcc_supports(path, arches) if arches else None
+        if toolkit.supports_gpus is not False:
+            toolkit.rejected = rejected
+            return toolkit
+        rejected.append(f"{path} ({toolkit.nvcc_version})")
+        fallback = fallback or toolkit
+    if fallback:
+        fallback.rejected = rejected
+        return fallback
+    return CUDAToolkit()
+
+
+# --- Existing llama-swap -----------------------------------------------------
+def parse_swap_args(argv: list[str]) -> dict:
+    """Pull the settings llamactl needs out of a llama-swap command line."""
+    found: dict = {"watch_config": False}
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        name, eq, value = arg.lstrip("-").partition("=")
+        if arg.startswith("-") and name in ("config", "listen"):
+            if not eq and i + 1 < len(argv):
+                i += 1
+                value = argv[i]
+            found[name] = value
+        elif arg.startswith("-") and name == "watch-config":
+            found["watch_config"] = value.lower() not in ("false", "0")
+        i += 1
+    return found
+
+
+def server_bin_from_config(text: str) -> tuple[str | None, int]:
+    """(most used llama-server path, number of models) in a llama-swap config."""
+    servers = Counter(re.findall(r"(/[^\s'\"]*/llama-server)(?=[\s'\"]|$)", text))
+    try:
+        from ruamel.yaml import YAML
+        document = YAML(typ="safe").load(text) or {}
+        models = len(document.get("models") or {})
+    except Exception:
+        models = 0
+    return (servers.most_common(1)[0][0] if servers else None), models
+
+
+def _unit_properties(unit: str) -> dict[str, str]:
+    out = _run(["systemctl", "show", unit, "--property",
+                "LoadState,ActiveState,ExecStart,EnvironmentFiles,MainPID"]) or ""
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+
+
+def _swap_units() -> list[str]:
+    out = _run(["systemctl", "list-unit-files", "--type=service", "--no-legend", "--plain"]) or ""
+    names = [line.split()[0] for line in out.splitlines() if line.strip()]
+    return sorted((n for n in names if re.search(r"llama-?swap", n) and "@" not in n),
+                  key=lambda n: n != "llama-swap.service")
+
+
+def _swap_process() -> tuple[int, list[str], bool] | None:
+    """A running llama-swap: (pid, argv, in a container). Never reads its environment."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            argv = [a for a in (entry / "cmdline").read_bytes().decode(errors="replace").split("\0") if a]
+            if not argv or os.path.basename(argv[0]) != "llama-swap":
+                continue
+            cgroup = (entry / "cgroup").read_text()
+        except OSError:
+            continue
+        ours = Path("/proc/self/cgroup").read_text()
+        contained = bool(re.search(r"docker|libpod|containerd|kubepods", cgroup)) and cgroup != ours
+        return int(entry.name), argv, contained
+    return None
+
+
+def detect_stack() -> ExistingStack:
+    stack = ExistingStack()
+    argv: list[str] = []
+    if shutil.which("systemctl"):
+        for unit in _swap_units():
+            props = _unit_properties(unit)
+            match = re.search(r"argv\[\]=(.*?) ;", props.get("ExecStart", ""))
+            if props.get("LoadState") != "loaded" or not match:
+                continue
+            argv = match.group(1).split()
+            stack.unit = unit
+            stack.active = props.get("ActiveState") == "active"
+            stack.pid = int(props.get("MainPID") or 0) or None
+            env = re.match(r"(\S+)", props.get("EnvironmentFiles", ""))
+            stack.env_file = env.group(1) if env else None
+            break
+    if not argv:
+        running = _swap_process()
+        if running:
+            stack.pid, argv, stack.container = running
+            stack.active = True
+    if not argv:
+        return stack
+    found = parse_swap_args(argv)
+    stack.swap_bin = next((a for a in argv if os.path.basename(a) == "llama-swap"), argv[0])
+    stack.config_path = found.get("config")
+    stack.listen = found.get("listen")
+    stack.watch_config = found["watch_config"]
+    if stack.config_path and not stack.container:
+        try:
+            stack.server_bin, stack.models = server_bin_from_config(Path(stack.config_path).read_text())
+        except OSError:
+            pass
+    return stack
+
+
+def detect_gpu_processes() -> list[GPUProcess]:
+    out = _run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory",
+                "--format=csv,noheader,nounits"])
+    result = []
+    for line in (out or "").splitlines():
+        parts = [p.strip() for p in line.split(",")]
+        if len(parts) >= 3 and parts[0].isdigit():
+            result.append(GPUProcess(int(parts[0]), os.path.basename(parts[1]),
+                                     int(parts[2]) if parts[2].isdigit() else None))
+    return result
+
+
+def port_in_use(port: int) -> bool:
+    """Is anything listening on this TCP port? Read from the kernel, no connection made."""
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            rows = Path(table).read_text().splitlines()[1:]
+        except OSError:
+            continue
+        for row in rows:
+            fields = row.split()
+            if fields[3] == "0A" and int(fields[1].rsplit(":", 1)[1], 16) == port:
+                return True
+    return False
 
 
 # --- System (CPU/RAM) --------------------------------------------------------
 def detect_system() -> SystemInfo:
     si = SystemInfo()
+
+    si.machine = os.uname().machine
+    si.systemd = Path("/run/systemd/system").is_dir()
+    try:
+        release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines()
+                       if "=" in line)
+        si.os_id = release.get("ID", "").strip('"') or None
+        si.os_name = release.get("PRETTY_NAME", "").strip('"') or None
+    except OSError:
+        pass
 
     # CPU model + cores from /proc/cpuinfo (portable, no deps)
     try:
@@ -271,11 +476,15 @@ def detect_build_env() -> BuildEnv:
 
 
 def detect_all() -> Detected:
+    gpu = detect_gpu()
+    arches = list(dict.fromkeys(g.cuda_arch for g in gpu.devices if g.cuda_arch))
     return Detected(
-        gpu=detect_gpu(),
-        cuda=detect_cuda_toolkit(),
+        gpu=gpu,
+        cuda=detect_cuda_toolkit(arches),
         system=detect_system(),
         build=detect_build_env(),
+        stack=detect_stack(),
+        gpu_processes=detect_gpu_processes(),
     )
 
 

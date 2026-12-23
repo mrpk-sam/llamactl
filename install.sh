@@ -1,101 +1,81 @@
 #!/usr/bin/env bash
-# ============================================================================
-# llamactl installer  —  curl -fsSL .../install.sh | sudo bash
-#                        (or from a checkout:  sudo ./install.sh)
+# Install or upgrade llamactl itself. It does not touch llama.cpp, llama-swap, models
+# or any service; `llamactl install` does that later, after showing its plan.
 #
-# Tailscale-style: installs llamactl into a self-contained venv under /opt and
-# drops a `llamactl` launcher on PATH. Idempotent — re-run to upgrade.
+#   git clone https://github.com/mrpk-sam/llamactl && cd llamactl && sudo ./install.sh
 #
-# Env overrides:
-#   LLAMACTL_REPO   git URL to fetch from when not run inside a checkout
-#                   (default: the public repo; set to your private one)
-#   LLAMACTL_REF    branch/tag to fetch (default: main)
-#   PREFIX          install root (default: /opt/llamactl)
-#   BINDIR          where the launcher goes (default: /usr/local/bin)
-# ============================================================================
+# Options, as environment variables:
+#   PREFIX          where it is installed (default /opt/llamactl)
+#   BINDIR          where the commands go (default /usr/local/bin)
+#   LLAMACTL_REPO, LLAMACTL_REF   what to fetch when not run from a checkout
 set -euo pipefail
 
-LLAMACTL_REPO="${LLAMACTL_REPO:-https://github.com/khalilhenry/llamactl.git}"
+LLAMACTL_REPO="${LLAMACTL_REPO:-https://github.com/mrpk-sam/llamactl.git}"
 LLAMACTL_REF="${LLAMACTL_REF:-main}"
 PREFIX="${PREFIX:-/opt/llamactl}"
 BINDIR="${BINDIR:-/usr/local/bin}"
-VENV="$PREFIX/venv"
+# On a machine in use, apt must not restart services as a side effect.
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l NEEDRESTART_SUSPEND=1
 
-say()  { printf '\033[1;32m==>\033[0m %s\n' "$*"; }
-warn() { printf '\033[1;33m!!\033[0m %s\n' "$*"; }
-die()  { printf '\033[1;31mxx\033[0m %s\n' "$*" >&2; exit 1; }
+say() { printf '==> %s\n' "$*"; }
+die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-# --- must be root (writes /opt and /usr/local/bin) --------------------------
-if [ "$(id -u)" -ne 0 ]; then
-  die "run as root:  curl -fsSL .../install.sh | sudo bash   (or: sudo ./install.sh)"
-fi
-
-# --- python 3.10+ -----------------------------------------------------------
+[[ $EUID -eq 0 ]] || die "run it with sudo"
 PY="$(command -v python3 || true)"
-[ -n "$PY" ] || die "python3 not found. Install it first (apt install python3 python3-venv)."
-PYVER="$("$PY" -c 'import sys; print("%d.%d"%sys.version_info[:2])')"
-PYMAJ="${PYVER%%.*}"; PYMIN="${PYVER##*.}"
-if [ "$PYMAJ" -lt 3 ] || { [ "$PYMAJ" -eq 3 ] && [ "$PYMIN" -lt 10 ]; }; then
-  die "python >= 3.10 required, found $PYVER"
-fi
-say "python $PYVER OK"
+[[ -n $PY ]] || die "python3 is missing (apt install python3 python3-venv)"
+"$PY" -c 'import sys; sys.exit(sys.version_info < (3, 10))' || die "Python 3.10 or newer is needed; this is $("$PY" -V)"
 
-# --- ensure venv module is available ----------------------------------------
-if ! "$PY" -m venv --help >/dev/null 2>&1; then
-  warn "python venv module missing; attempting apt install python3-venv"
-  if command -v apt-get >/dev/null 2>&1; then
-    apt-get update -qq && apt-get install -y python3-venv >/dev/null
-  else
-    die "cannot create venvs and no apt to fix it. Install python3-venv."
-  fi
+# On Ubuntu `python3 -m venv --help` works without the package that venvs need.
+if ! "$PY" -c 'import ensurepip, venv' 2>/dev/null; then
+  command -v apt-get >/dev/null || die "Python's venv module is missing"
+  say "installing python3-venv"
+  apt-get update -qq
+  apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
 fi
 
-# --- locate the source: local checkout, or fetch ---------------------------
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-SRC=""
-CLEANUP_SRC=""
-if [ -f "$SCRIPT_DIR/pyproject.toml" ] && [ -d "$SCRIPT_DIR/llamactl" ]; then
-  say "installing from local checkout: $SCRIPT_DIR"
-  SRC="$SCRIPT_DIR"
-else
-  command -v git >/dev/null 2>&1 || die "git needed to fetch $LLAMACTL_REPO (or run from a checkout)"
-  TMP="$(mktemp -d)"; CLEANUP_SRC="$TMP"
+TMP=""
+NEW="$PREFIX/versions/$(date +%Y%m%d-%H%M%S)"
+DONE=0
+cleanup() {
+  [[ -z $TMP ]] || rm -rf "$TMP"
+  [[ $DONE == 1 ]] || rm -rf "$NEW"      # a failed upgrade leaves the old version working
+}
+trap cleanup EXIT
+
+SRC="$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" && pwd)"
+if [[ ! -f $SRC/pyproject.toml || ! -d $SRC/llamactl ]]; then
+  command -v git >/dev/null || die "git is missing; run this from a checkout instead"
+  TMP="$(mktemp -d)"
   say "fetching $LLAMACTL_REPO ($LLAMACTL_REF)"
-  git clone --depth 1 --branch "$LLAMACTL_REF" "$LLAMACTL_REPO" "$TMP/src" 2>/dev/null \
-    || git clone --depth 1 "$LLAMACTL_REPO" "$TMP/src" \
-    || die "clone failed. For a PRIVATE repo, run install.sh from a local clone instead."
+  git clone -q --depth 1 --branch "$LLAMACTL_REF" "$LLAMACTL_REPO" "$TMP/src"
   SRC="$TMP/src"
 fi
 
-# --- create/refresh the venv and install ------------------------------------
-say "creating venv at $VENV"
-mkdir -p "$PREFIX"
-"$PY" -m venv "$VENV"
-"$VENV/bin/pip" install --quiet --upgrade pip
-say "installing llamactl + deps"
-"$VENV/bin/pip" install --quiet "$SRC"
+say "installing llamactl from $SRC"
+mkdir -p "$PREFIX/versions" "$BINDIR"
+"$PY" -m venv "$NEW"
+"$NEW/bin/pip" install --quiet --disable-pip-version-check "$SRC"
+"$NEW/bin/llamactl" --version >/dev/null || die "the new version does not start"
 
-# --- launcher on PATH -------------------------------------------------------
-say "installing launcher -> $BINDIR/llamactl"
-mkdir -p "$BINDIR"
-cat > "$BINDIR/llamactl" <<EOF
-#!/usr/bin/env bash
-exec "$VENV/bin/llamactl" "\$@"
-EOF
+OLD="$(readlink "$PREFIX/current" 2>/dev/null || true)"
+ln -sfn "$NEW" "$PREFIX/current"
+cat >"$BINDIR/llamactl" <<LAUNCHER
+#!/bin/sh
+exec "$PREFIX/current/bin/llamactl" "\$@"
+LAUNCHER
 chmod 755 "$BINDIR/llamactl"
+install -m 0755 "$SRC/uninstall.sh" "$BINDIR/llamactl-uninstall"
+DONE=1
+# Keep the previous version, drop older ones.
+for DIR in "$PREFIX"/versions/*; do
+  [[ $DIR == "$NEW" || $DIR == "$OLD" ]] || rm -rf "$DIR"
+done
+rm -rf "$PREFIX/venv"      # where llamactl 0.1 lived
 
-# --- cleanup ----------------------------------------------------------------
-[ -n "$CLEANUP_SRC" ] && rm -rf "$CLEANUP_SRC" || true
-
-say "installed. Version check:"
-"$BINDIR/llamactl" detect >/dev/null 2>&1 && echo "  llamactl runs OK" || warn "  llamactl installed but 'detect' errored — check python deps"
-
+say "$("$BINDIR/llamactl" --version) installed"
 cat <<'NEXT'
 
-Next steps:
-  llamactl                 # launch the TUI
-  llamactl dry-run         # preview the install plan (touches nothing) — DO THIS FIRST
-  llamactl export ./bundle # emit a standalone setup.sh bundle
-
-To uninstall:  sudo llamactl-uninstall   (or delete /opt/llamactl and /usr/local/bin/llamactl)
+Next:
+  sudo llamactl doctor     check this machine (changes nothing)
+  sudo llamactl install    show the plan, ask, then set up
 NEXT
