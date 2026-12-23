@@ -324,7 +324,7 @@ def check(plan: InstallPlan, det: detect.Detected) -> Checks:
     # Ports and other GPU users
     if concurrent:
         if not plan.instances:
-            c.problems.append("concurrency mode needs at least one --instance GPU:PORT:NAME:PATH")
+            c.problems.append("choose a model for at least one GPU (on the command line: --instance GPU:PORT:NAME:FILE)")
         c.problems += cfg.validate_concurrency_instances(plan.instances)
         known = {gpu.index for gpu in det.gpus}
         for instance in plan.instances:
@@ -334,9 +334,12 @@ def check(plan: InstallPlan, det: detect.Detected) -> Checks:
                 c.problems.append(f"model file not found: {instance.model.path}")
             if detect.port_in_use(instance.port) and not Path(SYSTEMD_DIR, instance.unit_name).exists():
                 c.problems.append(f"port {instance.port} is already in use")
-        if stack.active:
-            c.problems.append("llama-swap is running and would compete for the same GPUs. "
-                              f"Stop it first (systemctl disable --now {stack.unit or 'llama-swap'})")
+        if stack.active and (stack.container or not stack.unit):
+            c.problems.append("llama-swap is running and would compete for the same GPUs. It was not started as a "
+                              "service, so llamactl can't stop it; stop it yourself first")
+        elif stack.active:
+            c.warnings.append(f"this stops llama-swap ({stack.unit}), because both need the same GPU memory. Its config "
+                              "and models stay; undo, or going back to loading on demand, starts it again")
     elif not stack.present and detect.port_in_use(plan.port):
         c.problems.append(f"port {plan.port} is already used by another program; choose one with --listen 0.0.0.0:PORT")
     busy = [p for p in det.gpu_processes if p.name not in ("llama-server",)]
@@ -646,8 +649,30 @@ def _start(units: list[str], r: Runner) -> tuple[bool, str]:
     return ok, detail
 
 
+def _stop(units: list[str], r: Runner) -> None:
+    for unit in units:
+        if not r.dry_run:
+            r.run.stopping(unit)
+        r.sh(f"systemctl disable --now {shlex.quote(unit)}")
+
+
+def _is_on(unit: str) -> bool:
+    """Running, or set to start with the machine."""
+    return any(subprocess.run(["systemctl", verb, "--quiet", unit], check=False, capture_output=True).returncode == 0
+               for verb in ("is-active", "is-enabled"))
+
+
 def step_service(plan: InstallPlan, r: Runner) -> StepResult:
     path = Path(SYSTEMD_DIR, plan.swap_unit)
+    replaced = unused_instances([])          # going back from one model per GPU
+    if replaced:
+        _stop(replaced, r)
+        if plan.adopted or path.exists():
+            ok, detail = _start([plan.swap_unit], r)
+            if ok and not r.dry_run:
+                wait_for(f"{plan.swap_url}/v1/models", api_key(plan), 30)
+            return StepResult("service", ok, message=f"{plan.swap_unit} takes over from {', '.join(replaced)}"
+                              if ok else "llama-swap did not start", detail=detail)
     if plan.adopted or path.exists():
         return StepResult("service", True, True, f"keeping {plan.swap_unit}; it is not restarted")
     r.write(str(path), cfg.render_llamaswap_unit(
@@ -669,6 +694,13 @@ def step_cleanup(plan: InstallPlan, r: Runner) -> StepResult:
     return StepResult("idle-cleanup", ok, message="idle cleanup timer started", detail=detail)
 
 
+def unused_instances(instances: list[cfg.ConcurrencyInstance]) -> list[str]:
+    """One-model-per-GPU services that are still on, for GPUs without a model in this setup."""
+    wanted = {i.unit_name for i in instances}
+    return [path.name for path in sorted(Path(SYSTEMD_DIR).glob("llamactl-server-gpu*.service"))
+            if path.name not in wanted and _is_on(path.name)]
+
+
 def step_instances(plan: InstallPlan, r: Runner) -> StepResult:
     if plan.use_api_key and not Path(plan.server_env_file).exists():
         key = swapconfig.read_env_file(plan.env_file).get("LLAMA_SWAP_API_KEY") or cfg.gen_api_key()
@@ -684,6 +716,7 @@ def step_instances(plan: InstallPlan, r: Runner) -> StepResult:
         if path.exists():
             changed.append(instance.unit_name)
         r.write(str(path), text)
+    _stop(unused_instances(plan.instances) + ([plan.swap_unit] if plan.adopted and _is_on(plan.swap_unit) else []), r)
     ok, detail = _start([i.unit_name for i in plan.instances], r)
     for unit in changed:                     # enable --now leaves a running unit on its old command
         good, out = r.sh(f"systemctl restart {shlex.quote(unit)}")

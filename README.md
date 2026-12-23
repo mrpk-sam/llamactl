@@ -120,7 +120,9 @@ running model. llamactl tells you what is loaded and asks before it does that.
 
 By default llama-swap loads models on demand, and a large model is spread over all cards.
 
-To keep one model always loaded on each card instead:
+To keep one model always loaded on each card instead, choose "Keep one model loaded on each
+GPU" in Setup (`3`). Each card gets a list of the models on this machine, and "Add another
+model…" to download one. Nothing changes until you press Install. On the command line:
 
 ```bash
 sudo llamactl install \
@@ -130,7 +132,9 @@ sudo llamactl install \
 
 Each is a separate server on its own port (`GPU:PORT:NAME:FILE`), listening on this
 machine only, with its key in `/etc/llamactl/llama-server.env`. This mode does not run
-together with llama-swap, because both would want the same GPU memory.
+together with llama-swap, because both would want the same GPU memory: installing it stops
+llama-swap, and `llamactl rollback`, or installing the on-demand mode again, starts it again.
+A model is never split over cards here; one that is too big for its card runs partly from RAM.
 
 ## Where things are
 

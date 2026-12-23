@@ -396,7 +396,7 @@ def _is_model_gguf(filename: str, names: set[str]) -> bool:
     lower = filename.lower()
     if not lower.endswith(".gguf") or any(w in lower for w in ("mmproj", "projector", "adapter", "imatrix")):
         return False
-    if _is_helper(lower):
+    if _is_helper(lower) or re.search(r"(?<![a-z])(lora|dflash\d*)(?![a-z])", lower):
         return False
     parts = split_parts(filename)
     return parts[0] == filename and all(part in names for part in parts)

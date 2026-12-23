@@ -104,6 +104,12 @@ class Run:
                                   capture_output=True).returncode == 0
         self._add({"kind": "unit", "name": name, "enabled": ask("is-enabled"), "active": ask("is-active")})
 
+    def stopping(self, name: str) -> None:
+        """Record a systemd unit just before this run stops and disables it."""
+        self.unit(name)
+        self.data["changes"][-1]["kind"] = "stopped"
+        self._save()
+
 
 def runs() -> list[dict]:
     """Every recorded run, newest first."""
@@ -149,7 +155,7 @@ def rollback(run_id: str | None = None, dry_run: bool = False, log=print, force:
             log(f"  {path}")
         log("nothing was changed; use --force to undo it anyway")
         return False
-    ok, reload_units = True, False
+    ok, reload_units, restart = True, False, []
     prefix = "[DRY] " if dry_run else ""
     for change in reversed(target["changes"]):
         kind = change["kind"]
@@ -160,6 +166,10 @@ def rollback(run_id: str | None = None, dry_run: bool = False, log=print, force:
                     log(f"{prefix}systemctl {verb} {change['name']}")
                     if not dry_run:
                         subprocess.run(["systemctl", verb, change["name"]], check=False, capture_output=True)
+            continue
+        if kind == "stopped":
+            restart += [(verb, change["name"]) for was, verb in ((change["enabled"], "enable"), (change["active"], "start"))
+                        if was]
             continue
         path = Path(change["path"])
         if kind == "link":
@@ -182,10 +192,14 @@ def rollback(run_id: str | None = None, dry_run: bool = False, log=print, force:
             if not dry_run:
                 path.unlink(missing_ok=True)
         reload_units = reload_units or path.suffix in (".service", ".timer")
+    if not dry_run and reload_units and shutil.which("systemctl"):
+        subprocess.run(["systemctl", "daemon-reload"], check=False, capture_output=True)
+    for verb, name in restart:                  # last: what took their place is stopped by now
+        log(f"{prefix}systemctl {verb} {name}")
+        if not dry_run:
+            subprocess.run(["systemctl", verb, name], check=False, capture_output=True)
     if dry_run:
         return True
-    if reload_units and shutil.which("systemctl"):
-        subprocess.run(["systemctl", "daemon-reload"], check=False, capture_output=True)
     if ok:
         target["rolled_back"] = True
         atomic_write(STATE / "runs" / target["id"] / "manifest.json", json.dumps(target, indent=2), 0o600)

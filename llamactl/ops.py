@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
+import shlex
 import socket
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from . import config as cfg
@@ -23,6 +24,8 @@ class ModelRow:
     server: bool = True             # runs llama-server, so llamactl can tune it
     thinking: bool = True           # not switched off
     helper: bool = False            # a draft model is in use
+    flags: list[str] = field(default_factory=list)      # its choices to keep on another server, quoted
+    configured: bool = True         # False: only a file in the models folder
 
 
 def client_for(plan: installer.InstallPlan) -> manage.SwapClient | manage.ServerPool:
@@ -64,6 +67,21 @@ def reload_warning(plan: installer.InstallPlan, det: detect.Detected) -> str | N
             "and cuts off any answer in progress.")
 
 
+# What makes a model answer the way its owner set it up; placement and ports are not part of that.
+_KEPT_FLAGS = ("--mmproj", "--chat-template-kwargs", "--spec-type",
+               *swapconfig.THINKING, *swapconfig.HELPER, *swapconfig.HELPER_LAYERS)
+
+
+def _kept_flags(words: list[str]) -> list[str]:
+    kept = []
+    for i, word in enumerate(words):
+        name, eq, value = word.partition("=")
+        if name in _KEPT_FLAGS and (eq or i + 1 < len(words)):
+            name = "-md" if name in swapconfig.HELPER else name
+            kept += [name, shlex.quote(value if eq else words[i + 1])]
+    return kept
+
+
 def _option(words: list[str], *names: str) -> str:
     for i, word in enumerate(words):
         name, eq, value = word.partition("=")
@@ -90,6 +108,7 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
         row.ctx = _option(words[server:], "-c", "--ctx-size")
         flags = (swapconfig.split_command(cmd) or ("", ""))[1]
         row.thinking, row.helper = not swapconfig.thinking_off(flags), swapconfig.uses_helper(flags)
+        row.flags = _kept_flags(words[server:])
         row.n_cpu_moe = _option(cmd.split(), "--n-cpu-moe", "-ncmoe")
         env = dict(str(e).split("=", 1) for e in entry.get("env") or [] if "=" in str(e))
         row.gpu = env.get("CUDA_VISIBLE_DEVICES", "")
@@ -98,6 +117,56 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
         except OSError:
             pass
     return rows
+
+
+def available_models(plan: installer.InstallPlan) -> list[ModelRow]:
+    """Every model on this machine: those in llama-swap's config, then other files in the models folder."""
+    try:
+        rows = [r for r in model_rows(replace(plan, mode=cfg.DeploymentMode.SWAP)) if r.server and Path(r.path).is_file()]
+    except (OSError, ValueError):
+        rows = []
+    used = {os.path.realpath(path) for row in rows for path in [row.path, *shlex.split(" ".join(row.flags))]}
+    folder = Path(plan.models_dir)
+    names = {str(path.relative_to(folder)) for path in folder.rglob("*.gguf")} if folder.is_dir() else set()
+    for name in sorted(names, key=str.lower):
+        path = folder / name
+        if manage._is_model_gguf(name, names) and os.path.realpath(path) not in used:
+            try:
+                rows.append(ModelRow(manage.derive_model_name(path.name), gguf.split_size(path), path=str(path),
+                                     configured=False))
+            except OSError:
+                continue
+    return rows
+
+
+def keep_loaded(instances: list[cfg.ConcurrencyInstance], det: detect.Detected, gpu: int,
+                row: ModelRow | None) -> list[cfg.ConcurrencyInstance]:
+    """The same setup with this model, or none, kept on this GPU. The installer carries it out."""
+    old = next((i for i in instances if i.gpu_index == gpu), None)
+    others = [i for i in instances if i.gpu_index != gpu]
+    if not row:
+        return others
+    port = old.port if old else 8081 + gpu
+    while port in {i.port for i in others}:
+        port += 1
+    name = f"{row.name}-gpu{gpu}" if row.name in {i.name for i in others} else row.name
+    item = cfg.make_instance(gpu, port, name, row.path, int(row.ctx) if row.ctx.isdigit() and int(row.ctx) else
+                             cfg.DEFAULT_CTX, flags=row.flags)
+    item.gpu_vram_mb = next((g.vram_mb for g in det.gpus if g.index == gpu), None)
+    return sorted([*others, item], key=lambda i: i.gpu_index)
+
+
+def instance_note(item: cfg.ConcurrencyInstance) -> tuple[bool, str]:
+    """(does it fit on its GPU, what it will run with)."""
+    model = cfg.placed_model(item)
+    flags = " ".join(model.extra_flags)
+    text = f"Context {model.ctx}" + (", helper model" if swapconfig.uses_helper(flags) else "") \
+        + (", thinking off" if swapconfig.thinking_off(flags) else "") + f", port {item.port}. "
+    if not Path(model.path).is_file():
+        return False, f"The file is gone: {model.path}"
+    if model.ngl is None or model.n_cpu_moe:
+        return False, text + "Too big for this GPU alone: part of it runs from RAM, which is slower."
+    return True, text + "Fits on this GPU."
 
 
 def make_spec(det: detect.Detected, path: str, name: str = "", ctx: int = cfg.DEFAULT_CTX, gpu: int | None = None,

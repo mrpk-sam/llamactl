@@ -115,7 +115,18 @@ class ConfigTests(Sandbox):
         self.assertIn("CUDA_VISIBLE_DEVICES=1 CUDA_DEVICE_ORDER=PCI_BUS_ID", unit)
         self.assertIn("--port 8082", unit)
         self.assertNotIn("--api-key", unit)
+        instance.model.extra_flags = ["-rea", "off"]
         self.assertEqual(config.instance_from_dict(config.instance_to_dict(instance)), instance)
+
+    def test_a_model_too_big_for_its_gpu_still_starts(self):
+        path = self.dir / "big.gguf"
+        write_gguf(path, block_count=32, embedding_length=4096, **{"attention.head_count": 32,
+                                                                         "attention.head_count_kv": 4})
+        for size, everything in ((4, True), (7.9, False)):
+            os.truncate(path, int(size * 1024 ** 3))
+            instance = config.make_instance(0, 8081, "big", str(path))
+            command = config.render_concurrency_command(instance, "srv", 8192)
+            self.assertEqual("-ngl 99" in command, everything, command)
 
 
 class SwapConfigTests(Sandbox):
@@ -297,8 +308,50 @@ class InstallerTests(Sandbox):
         self.assertIn("container", self.problems(machine(stack=container)))
         model = config.make_instance(5, 8081, "a", "/missing.gguf")
         found = self.problems(machine(stack=self.existing()), instances=[model], mode=config.DeploymentMode.CONCURRENCY)
-        for text in ("no GPU 5", "/missing.gguf", "compete for the same GPUs"):
+        for text in ("no GPU 5", "/missing.gguf"):
             self.assertIn(text, found)
+        by_hand = detect.ExistingStack(active=True, pid=5, swap_bin="/opt/llama-swap")
+        self.assertIn("compete for the same GPUs", self.problems(
+            machine(stack=by_hand), instances=[model], mode=config.DeploymentMode.CONCURRENCY))
+
+    def test_one_model_per_gpu_takes_over_from_llama_swap_and_back(self):
+        det = machine(stack=self.existing())
+        write_gguf(self.dir / "a.gguf")
+        units = Path(installer.SYSTEMD_DIR)
+        units.mkdir()
+        old = units / "llamactl-server-gpu1.service"        # GPU 1 kept a model before
+        old.write_text("old")
+        on, ran = {"my-llama-swap.service", old.name}, []
+
+        def sh(runner, cmd, **_):
+            ran.append(cmd)
+            verb, unit = cmd.split()[1], cmd.split()[-1]
+            (on.add if verb == "enable" else on.discard if verb == "disable" else str)(unit)
+            return True, ""
+
+        def systemctl(args, **_):
+            if args[1] in ("enable", "start"):
+                on.add(args[2])
+            elif args[1] in ("disable", "stop"):
+                on.discard(args[2])
+            return CompletedProcess(args, 0 if not args[1].startswith("is-") or args[-1] in on else 3, "", "")
+        with patch.object(installer.os, "geteuid", return_value=0), patch.object(installer.Runner, "sh", sh), \
+             patch.object(installer.subprocess, "run", systemctl), patch.object(state.shutil, "which", return_value="x"), \
+             patch.object(installer.detect, "port_in_use", return_value=False), \
+             patch.object(installer, "http_status", return_value=200):
+            plan = self.plan(det, mode=config.DeploymentMode.CONCURRENCY,
+                             instances=[config.make_instance(0, 8081, "a", str(self.dir / "a.gguf"))])
+            results = installer.run_install(plan, det, dry_run=False, log=self.log.append)
+            self.assertTrue(all(r.ok for r in results), self.log)
+            self.assertIn("this stops llama-swap", "\n".join(self.log))
+            self.assertEqual(on, {"llamactl-server-gpu0.service"})
+            self.assertTrue(state.rollback(log=self.log.append))
+            self.assertEqual(on, {"my-llama-swap.service", old.name})
+            on.clear()
+            on.add(old.name)
+            results = installer.run_install(self.plan(det), det, dry_run=False, log=self.log.append)
+            self.assertTrue(all(r.ok for r in results), self.log)
+            self.assertEqual(on, {"my-llama-swap.service"})
 
     def test_a_missing_cuda_compiler_is_part_of_the_plan(self):
         for det in (machine(cuda=None), machine(cuda="13.0", supports=False)):
@@ -502,6 +555,46 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((change.call_args.args[1], change.call_args.kwargs["ctx"]), ("chat", 32768))
                 self.assertNotIn("helper", change.call_args.kwargs)
 
+    async def test_choosing_a_model_for_each_gpu(self):
+        gemma = ops.ModelRow("gemma", 7 << 30, "32768", path="/m/gemma.gguf", helper=True,
+                             flags=["-md", "/m/mtp.gguf", "--spec-type", "draft-mtp"])
+        rows = [gemma, ops.ModelRow("small", 2 << 30, path="/m/small-Q4_K_M.gguf", configured=False)]
+        with patch.object(self.app.ops, "available_models", return_value=rows), \
+             patch.object(manage, "download_gguf", return_value="/m/new-Q4_K_M.gguf"):
+            self.app.STATE.plan.models_dir = "/m"
+            async with self.app.LlamactlApp().run_test(size=(80, 40)) as pilot:
+                app, chosen = pilot.app, lambda: [(i.gpu_index, i.name, i.port) for i in self.app.STATE.instances]
+                await pilot.press("3")
+                app.query_one("#mode").value = "concurrency"
+                await pilot.pause(0.3)
+                select = app.query_one("#keep-0")
+                self.assertEqual([str(label).split("  ")[0] for label, _ in select._options],
+                                 ["Nothing", "gemma", "small-Q4_K_M.gguf", "Add another model…"])
+                self.assertFalse(self.app.STATE.concurrency)            # nothing is installed yet
+                self.assertEqual(app.query_one("#models").row_count, 2)
+                select.value = 0
+                await pilot.pause(0.3)
+                app.query_one("#keep-1").value = 0
+                await pilot.pause(0.3)
+                self.assertEqual(chosen(), [(0, "gemma", 8081), (1, "gemma-gpu1", 8082)])
+                self.assertEqual(self.app.STATE.instances[0].model.ctx, 32768)
+                self.assertIn("draft-mtp", self.app.STATE.instances[0].model.extra_flags)
+                app.query_one("#keep-1").value = -1
+                await pilot.pause(0.3)
+                self.assertEqual(chosen(), [(0, "gemma", 8081)])
+                app.action_refresh()                                    # keeps what was chosen
+                await pilot.pause(0.5)
+                self.assertEqual((chosen(), select.value), ([(0, "gemma", 8081)], 0))
+                app.query_one("#keep-1").value = -2
+                await pilot.pause(0.3)
+                self.assertIsInstance(app.screen, self.app.AddModel)
+                self.assertFalse(app.screen.query("#gpu"))              # the GPU is known already
+                app.screen.dismiss({"source": "https://x/new.gguf", "name": "new", "ctx": 8192, "gpu": None,
+                                    "speculative": False})
+                await pilot.pause(0.5)
+                self.assertEqual(chosen(), [(0, "gemma", 8081), (1, "new", 8082)])
+                self.assertEqual(app.query_one("#keep-1").value, 2)
+
     async def chat_app(self, pilot, server):
         patcher = patch.object(self.app.ops, "client_for", lambda plan: server.client)
         patcher.start()
@@ -656,6 +749,20 @@ class ContextTests(Sandbox):
         self.assertEqual(path.read_text(), before.replace("-c 8192", "-c 32768").replace("=4096", "=32768"))
         self.assertFalse(swapconfig.edit_model(str(path), "c", 32768, log=self.log.append))
         self.assertFalse(swapconfig.edit_model(str(path), "missing", 32768, log=self.log.append))
+
+    def test_lists_every_model_on_the_machine_once(self):
+        folder = self.dir / "models"
+        (folder / "MTP").mkdir(parents=True)
+        for name in ("used.gguf", "MTP/used-draft.gguf", "free-Q4_K_M.gguf", "mmproj-free.gguf",
+                     "big-00001-of-00002.gguf", "big-00002-of-00002.gguf", "half-00001-of-00002.gguf",
+                     "free-LoRA.gguf"):
+            write_gguf(folder / name)
+        path = self.dir / "config.yaml"
+        path.write_text(f"models:\n  mine:\n    cmd: llama-server -m {folder}/used.gguf -c 4096 --reasoning=off "
+                        f"--mmproj '{folder}/mmproj-free.gguf' --port ${{PORT}}\n  other:\n    cmd: vllm serve x\n")
+        rows = ops.available_models(installer.InstallPlan(config_path=str(path), models_dir=str(folder)))
+        self.assertEqual([(r.name, r.configured) for r in rows], [("mine", True), ("big", False), ("free", False)])
+        self.assertEqual(rows[0].flags, ["--reasoning", "off", "--mmproj", f"{folder}/mmproj-free.gguf"])
 
     def test_says_what_a_context_costs(self):
         write_gguf(self.dir / "m.gguf", "gemma4", block_count=40, context_length=131072, embedding_length=4096)

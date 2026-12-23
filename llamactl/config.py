@@ -17,6 +17,7 @@ import shlex
 import subprocess
 from dataclasses import dataclass, field, replace
 from enum import Enum
+from pathlib import Path
 
 from . import gguf
 
@@ -185,20 +186,22 @@ class ConcurrencyInstance:
 
 def instance_to_dict(instance: ConcurrencyInstance) -> dict:
     return {"gpu": instance.gpu_index, "port": instance.port, "name": instance.name,
-            "path": instance.model.path, "ctx": instance.model.ctx, "n_cpu_moe": instance.n_cpu_moe}
+            "path": instance.model.path, "ctx": instance.model.ctx, "n_cpu_moe": instance.n_cpu_moe,
+            "flags": instance.model.extra_flags}
 
 
 def instance_from_dict(data: dict) -> ConcurrencyInstance:
     return make_instance(int(data["gpu"]), int(data["port"]), str(data["name"]), str(data["path"]),
-                         int(data.get("ctx") or DEFAULT_CTX), data.get("n_cpu_moe"))
+                         int(data.get("ctx") or DEFAULT_CTX), data.get("n_cpu_moe"), data.get("flags"))
 
 
 def make_instance(gpu: int, port: int, name: str, path: str, ctx: int = DEFAULT_CTX,
-                  n_cpu_moe: int | None = None) -> ConcurrencyInstance:
-    model = ModelSpec(name=name, path=path, mtype=guess_model_type(path), ctx=ctx)
+                  n_cpu_moe: int | None = None, flags: list[str] | None = None) -> ConcurrencyInstance:
+    """`flags` are extra llama-server options, already shell-quoted."""
+    model = ModelSpec(name=name, path=path, mtype=guess_model_type(path), ctx=ctx, extra_flags=list(flags or []))
     size = None
     try:
-        info = gguf.model_info(path)
+        info = gguf.cached_info(path)
         size = math.ceil(info.file_bytes / 1024 / 1024)
         if model.mtype != ModelType.GEMMA:
             model.mtype = ModelType.MOE if info.is_moe else ModelType.DENSE
@@ -207,6 +210,22 @@ def make_instance(gpu: int, port: int, name: str, path: str, ctx: int = DEFAULT_
         pass
     apply_concurrency_model_defaults(model)
     return ConcurrencyInstance(name, model, gpu, port, n_cpu_moe, size)
+
+
+def placed_model(instance: ConcurrencyInstance, gpu_vram_mb: int | None = None) -> ModelSpec:
+    """The instance's model with what its one GPU can't hold kept in RAM."""
+    model = replace(instance.model, n_cpu_moe=instance.resolved_n_cpu_moe(gpu_vram_mb))
+    vram = gpu_vram_mb or instance.gpu_vram_mb
+    if vram:
+        flags = shlex.split(" ".join(model.extra_flags))
+        if "-md" in flags[:-1]:                  # the helper model takes memory on the same card
+            try:
+                vram -= Path(flags[flags.index("-md") + 1]).stat().st_size // 1024 ** 2
+            except OSError:
+                pass
+        apply_type_defaults(model, vram)
+    model.in_ram = bool(model.n_cpu_moe)
+    return model
 
 
 def validate_concurrency_instances(instances: list[ConcurrencyInstance]) -> list[str]:
@@ -450,8 +469,7 @@ def render_concurrency_command(
     features: ServerFeatures | None = None,
 ) -> str:
     """One independent llama-server on one GPU; a model is never split across cards."""
-    model = replace(instance.model, n_cpu_moe=instance.resolved_n_cpu_moe(gpu_vram_mb))
-    model.in_ram = bool(model.n_cpu_moe)
+    model = placed_model(instance, gpu_vram_mb)
     return " ".join([
         shlex.quote(server_bin),
         f"-m {shlex.quote(model.path)}",
