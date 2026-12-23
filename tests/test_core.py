@@ -475,6 +475,17 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.3)
                 self.assertEqual(remove.call_args.args[1], "chat")
 
+    async def test_tune_points_to_edit_for_an_ordinary_model(self):
+        with patch.object(self.app.ops, "can_tune", return_value=False), patch.object(manage, "freegpu") as freed:
+            async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+                await pilot.press("2")
+                await pilot.pause(0.3)
+                await pilot.press("t")
+                await pilot.pause(0.3)
+                self.assertIn("press e", " ".join(n.message for n in pilot.app._notifications))
+                self.assertIsNone(pilot.app.job)
+                freed.assert_not_called()
+
     async def test_editing_the_context(self):
         with patch.object(swapconfig, "edit_model", return_value=True) as change:
             async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
@@ -752,6 +763,14 @@ class HelperTests(Sandbox):
             self.assertEqual(self.saved, [])
         self.assertTrue(self.edit([20.0, 10.0], {"helper": True, "thinking": False}))
         self.assertEqual(self.saved, [{"thinking": False}])          # the rest is still saved
+
+    def test_tune_says_no_before_unloading_anything(self):
+        write_gguf(self.dir / "m.gguf", "gemma4", block_count=7)
+        with patch.object(cli.detect_mod, "detect_all", return_value=machine()), patch("builtins.print") as out, \
+             patch.object(manage.SwapClient, "unload_all") as unload:
+            self.assertEqual(cli.main(["tune", str(self.dir / "m.gguf")]), 1)
+        self.assertIn("--helper on", out.call_args.args[0])
+        unload.assert_not_called()
 
     def test_wrong_switch_values_are_explained(self):
         with patch("sys.stderr") as err, self.assertRaises(SystemExit):

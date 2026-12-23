@@ -379,6 +379,10 @@ def cmd_tune(args) -> int:
         if not command:
             print(path)
             return 1
+    if not ops.can_tune(ops.ModelRow(name or path, path=path)):       # say so before unloading anything
+        print("Tune is for mixture-of-experts models, and this isn't one. To make it faster, try:\n"
+              f"  sudo llamactl models edit {name or '<name>'} --helper on")
+        return 1
     if not args.dry_run:
         client = ops.client_for(plan)
         loaded = client.running() if isinstance(client, manage.SwapClient) else None

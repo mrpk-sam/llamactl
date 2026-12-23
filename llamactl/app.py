@@ -967,6 +967,10 @@ class LlamactlApp(App):
         if not row.server:
             self.notify(f"{row.name} does not run llama-server, so llamactl can't tune it.", severity="warning")
             return
+        if not ops.can_tune(row):
+            self.notify(f"Tune is for mixture-of-experts models, and {row.name} isn't one. "
+                        "To make it faster, press e and tick Helper model.", severity="warning", timeout=10)
+            return
 
         def job(emit):
             plan = STATE.plan

@@ -797,7 +797,8 @@ def tune_moe(model_path: str, server_bin: str, ctx: int = 16384, gpu_index: int 
         log(f"can't read {model_path}: {error}")
         return None
     if not info.is_moe:
-        log("this is not a mixture-of-experts model; there is nothing to tune")
+        log("this is not a mixture-of-experts model, so there is nothing to tune. "
+            "To make it faster, try: llamactl models edit <name> --helper on")
         return None
     total = gpu_mem_total_mb(gpu_index)
     if not total and not dry_run:

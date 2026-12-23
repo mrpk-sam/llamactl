@@ -134,6 +134,14 @@ def context_note(row: ModelRow, ctx: int, det: detect.Detected) -> tuple[bool, s
                          " It may not start; if so, choose a smaller context.")
 
 
+def can_tune(row: ModelRow) -> bool:
+    """Tuning finds how many layers' experts stay in RAM, so it needs a mixture of experts."""
+    try:
+        return gguf.cached_info(row.path).is_moe
+    except (OSError, ValueError):
+        return True                 # can't tell; tuning itself says what is wrong
+
+
 def can_think(row: ModelRow) -> bool:
     try:
         return gguf.cached_info(row.path).can_think
