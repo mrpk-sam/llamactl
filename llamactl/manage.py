@@ -21,6 +21,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import config as cfg
+from . import progress
+from .progress import format_file_size
 
 
 # ----------------------------------------------------------------------------
@@ -319,17 +321,6 @@ class HFGGUFFile:
         return f"{self.filename}  ({self.quantization}, {size}{split}) — {self.repo_id}"
 
 
-def format_file_size(size_bytes: int | None) -> str:
-    if size_bytes is None:
-        return "size unknown"
-    size = float(size_bytes)
-    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if size < 1024 or unit == "TiB":
-            return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
-        size /= 1024
-    return f"{size_bytes} B"
-
-
 def _hf_headers() -> dict:
     token = os.environ.get("HF_TOKEN", "")
     return {"User-Agent": "llamactl", **({"Authorization": f"Bearer {token}"} if token else {})}
@@ -484,22 +475,26 @@ def _hf_file_facts(url: str) -> tuple[int | None, str | None]:
             etag if re.fullmatch(r"[0-9a-f]{64}", etag) else None)
 
 
-def sha256(path: Path) -> str:
+def sha256(path: Path, report: progress.Report | None = None) -> str:
+    digest, done = hashlib.sha256(), 0
+    meter = progress.Meter("checking the file", path.stat().st_size, report) if report else None
     with path.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest() if hasattr(hashlib, "file_digest") else _slow(handle)
-
-
-def _slow(handle) -> str:                       # Python 3.10
-    digest = hashlib.sha256()
-    while chunk := handle.read(1 << 22):
-        digest.update(chunk)
+        while chunk := handle.read(1 << 22):
+            digest.update(chunk)
+            done += len(chunk)
+            if meter:
+                meter.update(done)
+    if meter:
+        meter.close()
     return digest.hexdigest()
 
 
-def _download(url: str, dest: Path, size: int | None, log) -> None:
+def _download(url: str, dest: Path, size: int | None, log, report: progress.Report, label: str = "") -> None:
     """Download to <name>.part, continuing an earlier attempt, and retry dropped connections."""
     part = dest.with_name(dest.name + ".part")
-    shown = 0.0
+    began, before = time.monotonic(), part.stat().st_size if part.exists() else 0
+    if before:
+        log(f"  continuing from {format_file_size(before)}")
     for attempt in range(8):
         have = part.stat().st_size if part.exists() else 0
         if size and have >= size:
@@ -516,13 +511,12 @@ def _download(url: str, dest: Path, size: int | None, log) -> None:
             with urllib.request.urlopen(request, timeout=60) as response:
                 resumed = response.status == 206
                 have = have if resumed else 0
+                meter = progress.Meter(label or dest.name, size, report, have)
                 with part.open("ab" if resumed else "wb") as out:
-                    while chunk := response.read(1 << 20):
+                    while chunk := response.read(1 << 18):
                         out.write(chunk)
                         have += len(chunk)
-                        if time.monotonic() - shown > 10:
-                            shown = time.monotonic()
-                            log(f"  {format_file_size(have)}" + (f" of {format_file_size(size)}" if size else ""))
+                        meter.update(have)
             if not size or have >= size:
                 break
         except urllib.error.HTTPError as error:
@@ -530,14 +524,20 @@ def _download(url: str, dest: Path, size: int | None, log) -> None:
                 raise
         except OSError:
             pass
-        time.sleep(min(30, 2 ** attempt))
+        finally:
+            report(None)
         log("  connection dropped, continuing")
+        time.sleep(min(30, 2 ** attempt))
     if size and part.stat().st_size != size:
         raise OSError(f"incomplete download: {part.stat().st_size} of {size} bytes")
+    seconds = max(1.0, time.monotonic() - began)
+    log(f"  downloaded in {progress.format_time(seconds)}"
+        + (f", {format_file_size((part.stat().st_size - before) / seconds)}/s" if part.stat().st_size > before else ""))
     os.replace(part, dest)
 
 
-def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -> str | None:
+def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False,
+                  report: progress.Report | None = None) -> str | None:
     """
     Download a model (every part of a split one) and return the local path, or None.
     Files are checked against the checksum Hugging Face publishes. Models are always
@@ -551,6 +551,7 @@ def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -
     urls = {part: urllib.parse.urlunparse(parsed._replace(path=urllib.parse.quote(f"{folder}/{part}")))
             for part in split_parts(name)}
     first = Path(models_dir) / split_parts(name)[0]
+    report = report or progress.log_lines(log)
     if dry_run:
         for part, link in urls.items():
             log(f"[DRY] download {link} to {models_dir}/{part}")
@@ -567,7 +568,7 @@ def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -
             log(f"not enough disk space in {models_dir}: needs {format_file_size(needed)}, "
                 f"{format_file_size(free)} free (2 GiB is kept in reserve)")
             return None
-        for part in urls:
+        for number, part in enumerate(urls, 1):
             dest = Path(models_dir, part)
             if part not in todo:
                 log(f"already here: {dest}")
@@ -577,10 +578,11 @@ def download_gguf(url: str, models_dir: str, log=print, dry_run: bool = False) -
                 log(f"{dest} exists with a different size; move it away first")
                 return None
             log(f"downloading {part} ({format_file_size(size)})")
-            _download(urls[part], dest, size, log)
+            _download(urls[part], dest, size, log, report,
+                      f"part {number} of {len(urls)}" if len(urls) > 1 else "")
             if sha:
                 log("  checking the checksum")
-                if sha256(dest) != sha:
+                if sha256(dest, report) != sha:
                     dest.unlink()
                     log("  the checksum is wrong; the file was deleted. Try again")
                     return None

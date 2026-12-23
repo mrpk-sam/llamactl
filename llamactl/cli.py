@@ -18,7 +18,7 @@ from . import __version__
 from . import config as cfg
 from . import detect as detect_mod
 from . import installer as inst
-from . import manage, ops, state, swapconfig
+from . import manage, ops, progress, state, swapconfig
 
 
 def _parse_instance(value: str) -> cfg.ConcurrencyInstance:
@@ -73,6 +73,11 @@ def confirm(question: str, args) -> bool:
         print("Not changing anything without a confirmation. Add --yes to go ahead.")
         return False
     return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+
+
+def watched() -> progress.Report | None:
+    """A progress bar if this is a terminal; otherwise the default, a log line now and then."""
+    return progress.terminal() if sys.stdout.isatty() else None
 
 
 def need_root() -> None:
@@ -146,7 +151,7 @@ def cmd_install(args) -> int:
         return 1
     # A dropped SSH connection must not stop a half-finished install.
     signal.signal(signal.SIGHUP, signal.SIG_IGN)
-    results = inst.run_install(plan, det, dry_run=False)
+    results = inst.run_install(plan, det, dry_run=False, report=watched())
     if not all(r.ok for r in results):
         return 1
     if plan.mode == cfg.DeploymentMode.SWAP:
@@ -176,7 +181,7 @@ def cmd_engine(args) -> int:
         if not confirm(f"Build llama.cpp {inst.resolve_engine_ref(args.version)} next to the current one?", args):
             return 1
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        r = inst.Runner(dry_run=False, title=f"engine {args.version}")
+        r = inst.Runner(dry_run=False, title=f"engine {args.version}", report=watched())
     try:
         result = inst.ensure_cuda(plan, r)
     except (OSError, ValueError, KeyError) as error:
@@ -271,6 +276,19 @@ def cmd_models(args) -> int:
     if not args.dry_run:
         need_root()
     common = {"swap_bin": plan.swap_bin, "env_file": plan.env_file, "dry_run": args.dry_run}
+    if args.models_cmd == "edit":
+        row = next((r for r in ops.model_rows(plan) if r.name == args.name), None)
+        if not row:
+            print(f"'{args.name}' is not in the config")
+            return 1
+        fine, note = ops.context_note(row, args.ctx, det)
+        print(note or f"{args.name}: context {row.ctx or 'not set'} -> {args.ctx}")
+        if not fine or (not args.dry_run and not confirm_reload(plan, det, args)):
+            return 1
+        ok = swapconfig.set_context(plan.config_path, args.name, args.ctx, **common)
+        if ok and not args.dry_run:
+            after_config_change(plan, det)
+        return 0 if ok else 1
     if args.models_cmd == "remove":
         if not args.dry_run and not confirm(f"Remove {args.name} from {plan.config_path}? "
                                             "(The model file is kept.)", args):
@@ -295,7 +313,7 @@ def cmd_models(args) -> int:
         if not url:
             return 1
         path = manage.download_gguf(url.replace("/blob/", "/resolve/"), args.models_dir or plan.models_dir,
-                                    dry_run=args.dry_run)
+                                    dry_run=args.dry_run, report=watched())
         if not path:
             return 1
     if args.mmproj and not Path(args.mmproj).is_file():
@@ -461,6 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--models-dir", help="download here instead")
     add.add_argument("--dry-run", action="store_true")
     add.add_argument("-y", "--yes", action="store_true")
+    edit = ms.add_parser("edit", help="change a model's context length")
+    edit.add_argument("name")
+    edit.add_argument("--ctx", type=int, required=True, help="new context length")
+    edit.add_argument("--dry-run", action="store_true")
+    edit.add_argument("-y", "--yes", action="store_true")
     remove = ms.add_parser("remove", help="remove a model from the config; its file is kept")
     remove.add_argument("name")
     remove.add_argument("--dry-run", action="store_true")

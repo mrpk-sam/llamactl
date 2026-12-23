@@ -59,6 +59,7 @@ off the network.
 | `models list` | Configured models. |
 | `models search <words>` | Search Hugging Face for GGUF models. |
 | `models add <file, link or words>` | Add a model, downloading it if needed. |
+| `models edit <name> --ctx 32768` | Change its context length. |
 | `models remove <name>` | Remove it from the config. The file is kept. |
 | `models check [names]` | Load each model and ask it something. |
 | `tune <name>` | Find the fastest setting for a mixture-of-experts model that is larger than the GPU. |
@@ -77,11 +78,12 @@ Commands that change something have `--dry-run`, and ask for confirmation unless
 for the current tab are listed at the bottom.
 
 - **1 Overview**: GPU and RAM use, what is loaded, and any problem worth knowing about.
-- **2 Models**: `Enter` loads a model, `a` adds one, `t` tunes, `d` removes, `c` checks
+- **2 Models**: `Enter` loads a model, `a` adds one, `e` changes its context length, `t` tunes, `d` removes, `c` checks
   them all, `u` unloads the GPUs.
 - **3 Setup**: `p` shows the plan, `i` installs, `z` undoes the last change.
 
-Progress appears in the activity log; `l` enlarges it. For the first install over an
+Downloads show a progress bar with the speed and the time left. Everything else is reported
+in the activity log; `l` enlarges it. For the first install over an
 unreliable connection, use `sudo llamactl install`, which survives a disconnect.
 
 ## Adding models

@@ -27,7 +27,7 @@ from . import __version__
 from . import config as cfg
 from . import detect as detect_mod
 from . import installer as inst
-from . import manage, ops, state, swapconfig
+from . import manage, ops, progress, state, swapconfig
 
 THEME = Theme(
     name="llamactl", dark=True,
@@ -188,6 +188,45 @@ class AddModel(ModalScreen[dict | None]):
                       "gpu": None if gpu == -1 else gpu, "speculative": self.query_one("#spec", Checkbox).value})
 
 
+class EditModel(ModalScreen[int | None]):
+    """Change a model's context length, seeing what it costs while typing."""
+    BINDINGS = [Binding("escape", "dismiss(None)", "Cancel")]
+
+    def __init__(self, row: ops.ModelRow):
+        super().__init__()
+        self.row = row
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog"):
+            yield Label(self.row.name, classes="title", markup=False)
+            yield Label("Context length, in tokens")
+            yield Input(self.row.ctx, placeholder="e.g. 32768", id="new-ctx", type="integer")
+            yield Static(id="cost")
+            with Horizontal(classes="buttons"):
+                yield Button("Cancel", id="cancel")
+                yield Button("Save", id="save", variant="primary")
+
+    def _value(self) -> int:
+        text = self.query_one("#new-ctx", Input).value
+        return int(text) if text.isdigit() else 0
+
+    @on(Input.Changed, "#new-ctx")
+    def _changed(self):
+        fine, note = ops.context_note(self.row, self._value(), STATE.detected)
+        self.query_one("#cost", Static).update(Text(note, "" if fine else BAD))
+        self.query_one("#save", Button).disabled = not fine
+
+    @on(Input.Submitted, "#new-ctx")
+    @on(Button.Pressed, "#save")
+    def _save(self):
+        if not self.query_one("#save", Button).disabled:
+            self.dismiss(self._value())
+
+    @on(Button.Pressed, "#cancel")
+    def _cancel(self):
+        self.dismiss(None)
+
+
 # ----------------------------------------------------------------------------
 # Overview
 # ----------------------------------------------------------------------------
@@ -212,9 +251,10 @@ class ModelTable(DataTable):
 class Models(Vertical):
     BINDINGS = [
         Binding("a", "app.add_model", "Add"),
+        Binding("e", "app.edit_model", "Edit"),
         Binding("t", "app.tune_model", "Tune"),
         Binding("d,delete", "app.remove_model", "Remove"),
-        Binding("c", "app.check_models", "Check all"),
+        Binding("c", "app.check_models", "Check"),
         Binding("u", "app.free_gpus", "Unload"),
     ]
 
@@ -321,6 +361,8 @@ class LlamactlApp(App):
     Models, #models { height: 1fr; }
     #models, #results { background: $background; }
     #empty { height: auto; color: $text-muted; padding: 0 1; }
+    #progress { height: 2; display: none; background: $surface; padding: 0 1; }
+    #progress.on { display: block; }
     #log { height: 7; border-top: solid $panel; background: $surface; padding: 0 1; border-title-color: $primary; }
     #log.big { height: 65%; }
     #mode { margin-top: 1; }
@@ -338,6 +380,7 @@ class LlamactlApp(App):
     .dialog .buttons { margin-top: 1; align-horizontal: right; }
     .title { text-style: bold; color: $primary; }
     #results { height: 1fr; min-height: 5; max-height: 16; }
+    #cost { height: auto; min-height: 2; color: $text-muted; }
     #hint { color: $text-muted; height: auto; }
     #options { height: auto; }
     #options Input { width: 1fr; }
@@ -348,13 +391,14 @@ class LlamactlApp(App):
         Binding("1", "tab('overview')", "Overview", show=False),
         Binding("2", "tab('models-tab')", "Models", show=False),
         Binding("3", "tab('setup')", "Setup", show=False),
-        Binding("l", "big_log", "Log"), Binding("r", "refresh", "Refresh"), Binding("q", "quit", "Quit"),
+        Binding("l", "big_log", "Log"), Binding("r", "refresh", "Refresh", show=False), Binding("q", "quit", "Quit"),
     ]
     ENABLE_COMMAND_PALETTE = False
 
     def __init__(self):
         super().__init__()
         self.job: str | None = None
+        self.percent = ""
         self.rows: list[ops.ModelRow] = []
 
     def compose(self) -> ComposeResult:
@@ -366,6 +410,7 @@ class LlamactlApp(App):
                 yield Models()
             with TabPane("3 Setup", id="setup"):
                 yield Setup()
+        yield Static(id="progress")
         yield RichLog(id="log", wrap=True, min_width=20, max_lines=5000)
         yield Footer()
 
@@ -406,6 +451,29 @@ class LlamactlApp(App):
             if self.is_running:
                 self.call_from_thread(self.poll)
 
+    def report(self, p: progress.Progress | None) -> None:
+        """Show download progress; called from a job's thread."""
+        if self.is_running:
+            self.call_from_thread(self._show_progress, p)
+
+    def _show_progress(self, p: progress.Progress | None) -> None:
+        if not self.query("#progress"):
+            return                      # the app is closing
+        line = self.query_one("#progress", Static)
+        line.set_class(p is not None, "on")
+        if p:
+            width = self.size.width - 2
+            numbers = progress.layout(p, width)[3]
+            label = p.label[:max(0, width - len(numbers) - 2)]
+            filled = int((p.share or 0) * width)
+            line.update(Text.assemble((label, "bold"), " " * max(2, width - len(label) - len(numbers)), numbers, "\n",
+                                      ("━" * filled, THEME.primary), ("━" * (width - filled), "#3a4248"),
+                                      no_wrap=True))
+        percent = f" {int(p.share * 100)}%" if p and p.share is not None else ""
+        if percent != self.percent:
+            self.percent = percent
+            self.update_bar()
+
     def ask(self, question: str, yes: str = "Yes") -> bool:
         """Ask from inside a job and wait for the answer."""
         done, answer = threading.Event(), [False]
@@ -439,7 +507,7 @@ class LlamactlApp(App):
         text = Text.assemble(("llamactl ", f"bold {THEME.primary}"), (f"{__version__}  ", DIM),
                              f"{socket.gethostname()}  ", service)
         if self.job:
-            text += Text(f"   working: {self.job}", WARN)
+            text += Text(f"   working:{self.percent} {self.job}", WARN)
         self.query_one("#bar", Static).update(text)
 
     @work(thread=True, exclusive=True, group="poll")
@@ -562,7 +630,7 @@ class LlamactlApp(App):
         def job(emit):
             source, plan = choice["source"], STATE.plan
             path = str(Path(source).resolve()) if Path(source).is_file() else \
-                manage.download_gguf(source, plan.models_dir, log=emit)
+                manage.download_gguf(source, plan.models_dir, log=emit, report=self.report)
             if not path:
                 return
             spec = ops.make_spec(STATE.detected, path, choice["name"], choice["ctx"], choice["gpu"],
@@ -572,6 +640,17 @@ class LlamactlApp(App):
                     and spec.n_cpu_moe:
                 emit("Part of this model runs from RAM. Select it and press t to find its fastest setting.")
         self.start(f"adding {choice['name']}", job)
+
+    def action_edit_model(self):
+        row = self._row()
+        if not row or not self._swap_only() or not self.root():
+            return
+        if not row.server:
+            self.notify(f"{row.name} does not run llama-server, so llamactl can't edit it.", severity="warning")
+            return
+        self.push_screen(EditModel(row), lambda ctx: self.start(f"changing {row.name}", lambda emit: self._save(
+            emit, lambda **k: swapconfig.set_context(STATE.plan.config_path, row.name, ctx, **k)))
+            if ctx and str(ctx) != row.ctx else None)
 
     def action_remove_model(self):
         row = self._row()
@@ -655,7 +734,7 @@ class LlamactlApp(App):
             mode, instances = STATE.plan.mode, STATE.plan.instances
             STATE.detected = detect_mod.detect_all()
             STATE.plan = inst.build_plan(STATE.detected, mode=mode, instances=instances)
-            results = inst.run_install(STATE.plan, STATE.detected, dry_run=dry_run, log=emit)
+            results = inst.run_install(STATE.plan, STATE.detected, dry_run=dry_run, log=emit, report=self.report)
             if all(r.ok for r in results):
                 emit("This is only the plan; nothing was changed." if dry_run else "Installed.")
             if not dry_run:

@@ -31,7 +31,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import config as cfg
-from . import detect, manage, state, swapconfig
+from . import detect, manage, progress, state, swapconfig
 
 ENGINES_DIR = "/usr/local/lib/llama.cpp"
 LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
@@ -172,8 +172,9 @@ class Runner:
     """Runs commands and writes files, or only says what it would do."""
 
     def __init__(self, dry_run: bool = True, log: Callable[[str], None] | None = None,
-                 title: str = "install"):
+                 title: str = "install", report: progress.Report | None = None):
         self.dry_run = dry_run
+        self.report = report or progress.log_lines(self.log)      # download progress
         self._out = log or print
         self.run = state.Run(title)
         self.logfile: Path | None = None
@@ -475,7 +476,7 @@ def ensure_cuda(plan: InstallPlan, r: Runner) -> StepResult:
             entry = index[part][platform]
             r.log(f"  downloading {part} ({int(entry['size']) // 1024 ** 2} MB)")
             archive = work / "part.tar.xz"
-            fetch(CUDA_REDIST + entry["relative_path"], archive)
+            fetch(CUDA_REDIST + entry["relative_path"], archive, r.report, part)
             if manage.sha256(archive) != entry["sha256"]:
                 return StepResult("cuda", False, message=f"{part} does not match NVIDIA's checksum")
             ok, out = r.sh(f"mkdir -p {shlex.quote(directory)}/cuda && tar -xJf {shlex.quote(str(archive))} "
@@ -557,10 +558,21 @@ def step_engine(plan: InstallPlan, r: Runner) -> StepResult:
     return build_engine(plan, r)
 
 
-def fetch(url: str, dest: Path, timeout: int = 60) -> None:
+def fetch(url: str, dest: Path, report: progress.Report | None = None, label: str = "", timeout: int = 60) -> None:
     request = urllib.request.Request(url, headers={"User-Agent": "llamactl"})
     with urllib.request.urlopen(request, timeout=timeout) as response, dest.open("wb") as out:
-        shutil.copyfileobj(response, out)
+        size = response.headers.get("Content-Length") or ""
+        meter = progress.Meter(label or dest.name, int(size) if size.isdigit() else None, report or (lambda p: None))
+        done = 0
+        try:
+            while chunk := response.read(1 << 18):
+                out.write(chunk)
+                done += len(chunk)
+                meter.update(done)
+        finally:
+            meter.close()
+    if size.isdigit() and done != int(size):
+        raise OSError(f"incomplete download of {label or url}: {done} of {size} bytes")
 
 
 def step_install_swap(plan: InstallPlan, r: Runner) -> StepResult:
@@ -577,7 +589,7 @@ def step_install_swap(plan: InstallPlan, r: Runner) -> StepResult:
         sums = next(name for name in assets if name.endswith("checksums.txt"))
         with tempfile.TemporaryDirectory() as directory:
             work = Path(directory)
-            fetch(assets[archive], work / "swap.tar.gz")
+            fetch(assets[archive], work / "swap.tar.gz", r.report, "llama-swap")
             fetch(assets[sums], work / "sums.txt")
             expected = dict(reversed(line.split()) for line in (work / "sums.txt").read_text().splitlines()
                             if len(line.split()) == 2)
@@ -758,12 +770,13 @@ def report_checks(c: Checks, log: Callable[[str], None]) -> None:
 
 
 def run_install(plan: InstallPlan, det: detect.Detected | None = None, dry_run: bool = True,
-                log: Callable[[str], None] | None = None) -> list[StepResult]:
+                log: Callable[[str], None] | None = None,
+                report: progress.Report | None = None) -> list[StepResult]:
     det = det or detect.detect_all()
     if not dry_run and os.geteuid() != 0:
         (log or print)("Run this with sudo: it installs services.")
         return [StepResult("root", False, message="not running as root")]
-    r = Runner(dry_run, log, f"install ({plan.mode.value})")
+    r = Runner(dry_run, log, f"install ({plan.mode.value})", report)
     r.log("=== Checks ===")
     checks = check(plan, det)
     report_checks(checks, r.log)

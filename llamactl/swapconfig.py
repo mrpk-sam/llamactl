@@ -147,6 +147,25 @@ def remove_model(path: str, name: str, swap_bin: str | None = None, env_file: st
     return _commit(path, document, f"remove model {name}", swap_bin, env_file, log, dry_run)
 
 
+def set_context(path: str, name: str, ctx: int, swap_bin: str | None = None,
+                env_file: str | None = None, log=print, dry_run: bool = False) -> bool:
+    """Change only the context length in one model's command."""
+    document = load(path)
+    entry = (document.get("models") or {}).get(name)
+    cmd = str(entry.get("cmd") or "") if isinstance(entry, dict) else ""
+    # Only what follows llama-server: in `taskset -c 0-7 llama-server ...` the first -c is not ours.
+    server = re.search(r"llama-server(?=[\s'\"]|$)", cmd)
+    if not server:
+        log(f"'{name}' is not in the config" if not entry else f"'{name}' does not run llama-server")
+        return False
+    before, flags = cmd[:server.end()], cmd[server.end():]
+    flags, found = re.subn(r"(?<!\S)(-c|--ctx-size)(\s+|=)\S+", lambda m: f"{m.group(1)}{m.group(2)}{ctx}", flags)
+    new = before + flags if found else cmd.rstrip("\n") + f"\n-c {ctx}\n"
+    entry["cmd"] = LiteralScalarString(new) if "\n" in new else new
+    log(f"{name}: context {ctx}")
+    return _commit(path, document, f"context of {name}: {ctx}", swap_bin, env_file, log, dry_run)
+
+
 def set_n_cpu_moe(path: str, name: str, value: int, swap_bin: str | None = None,
                   env_file: str | None = None, log=print, dry_run: bool = False) -> bool:
     """Change only --n-cpu-moe in one model's command; every other flag stays as written."""

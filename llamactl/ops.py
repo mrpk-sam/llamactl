@@ -93,6 +93,28 @@ def make_spec(det: detect.Detected, path: str, name: str = "", ctx: int = cfg.DE
     return cfg.apply_type_defaults(spec, sum(g.vram_mb or 0 for g in gpus) or None, max(1, len(gpus)))
 
 
+def context_note(row: ModelRow, ctx: int, det: detect.Detected) -> tuple[bool, str]:
+    """(is it fine, what this context means) for a configured model: its limit and the memory it takes."""
+    if ctx < 512:
+        return False, "Use at least 512."
+    try:
+        info = gguf.model_info(row.path)
+    except (OSError, ValueError):
+        return True, ""
+    if info.context_length and ctx > info.context_length:
+        return False, f"This model goes up to {info.context_length}."
+    gpus = [g for g in det.gpus if not row.gpu.isdigit() or g.index == int(row.gpu)]
+    if not gpus:
+        return True, ""
+    need = info.file_bytes // 1024 ** 2 + cfg.COMPUTE_MB * len(gpus) + cfg.estimate_kv_mb(info, ctx)
+    have = sum(g.vram_mb or 0 for g in gpus)
+    text = f"Needs up to about {need / 1024:.1f} GB; the GPU memory is {have / 1024:.1f} GB."
+    if need <= have - cfg.HEADROOM_MB * len(gpus):
+        return True, text
+    return True, text + (" Tune it afterwards (t) to find what must stay in RAM." if info.is_moe else
+                         " It may not start; if so, choose a smaller context.")
+
+
 def fit_note(size_bytes: int | None, det: detect.Detected) -> str:
     """Where a model of this size would go: shown before downloading it."""
     if not size_bytes or not det.gpus:

@@ -1,8 +1,11 @@
+import hashlib
+import http.server
 import json
 import os
 import struct
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from subprocess import CompletedProcess
@@ -10,7 +13,7 @@ from unittest.mock import patch
 
 from ruamel.yaml import YAML
 
-from llamactl import cli, config, detect, export, gguf, installer, manage, ops, state, swapconfig
+from llamactl import cli, config, detect, export, gguf, installer, manage, ops, progress, state, swapconfig
 
 LIVE_CONFIG = """\
 # my notes
@@ -472,14 +475,122 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(0.3)
                 self.assertEqual(remove.call_args.args[1], "chat")
 
+    async def test_editing_the_context(self):
+        with patch.object(swapconfig, "set_context", return_value=True) as change:
+            async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+                await pilot.press("2")
+                await pilot.pause(0.3)
+                await pilot.press("e")
+                await pilot.pause(0.2)
+                pilot.app.screen.query_one("#new-ctx").value = "32768"
+                await pilot.press("enter")
+                await pilot.pause(0.5)
+                change.assert_not_called()              # chat is loaded, so it asks first
+                await pilot.press("y")
+                await pilot.pause(0.3)
+                self.assertEqual(change.call_args.args[1:], ("chat", 32768))
+
+    async def test_shows_download_progress_and_takes_it_away(self):
+        shown, go_on = threading.Event(), threading.Event()
+        async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+            def job(emit):
+                pilot.app.report(progress.Progress("m.gguf", 43, 100, 10))
+                shown.set()
+                go_on.wait(5)
+                pilot.app.report(None)
+            pilot.app.start("adding m", job)
+            while not shown.is_set():
+                await pilot.pause(0.05)
+            line = pilot.app.query_one("#progress")
+            self.assertTrue(line.display)
+            self.assertIn("43%", str(line.render()))
+            self.assertIn("43%", str(pilot.app.query_one("#bar").render()))
+            go_on.set()
+            await pilot.pause(0.5)
+            self.assertFalse(line.display)
+
     async def test_does_not_quit_in_the_middle_of_a_job(self):
-        import threading
         release = threading.Event()
         async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
             pilot.app.start("something", lambda emit: release.wait(5))
             await pilot.press("q")
             self.assertTrue(pilot.app.is_running)
             release.set()
+
+
+class ContextTests(Sandbox):
+    def test_changes_only_the_context(self):
+        path = self.dir / "c.yaml"
+        path.write_text("# mine\nmodels:\n  a:\n    cmd: taskset -c 0-7 /x/llama-server -m /m.gguf --port ${PORT} -c 8192 -ngl 99\n"
+                        "  b:\n    cmd: |\n      /x/llama-server\n      -m /b.gguf\n      --ctx-size=4096\n"
+                        "  c:\n    cmd: python serve.py -c 1\n")
+        before = path.read_text()
+        for name in ("a", "b"):
+            self.assertTrue(swapconfig.set_context(str(path), name, 32768, log=self.log.append), self.log)
+        self.assertEqual(path.read_text(), before.replace("-c 8192", "-c 32768").replace("=4096", "=32768"))
+        self.assertFalse(swapconfig.set_context(str(path), "c", 32768, log=self.log.append))
+        self.assertFalse(swapconfig.set_context(str(path), "missing", 32768, log=self.log.append))
+
+    def test_says_what_a_context_costs(self):
+        write_gguf(self.dir / "m.gguf", "gemma4", block_count=40, context_length=131072, embedding_length=4096)
+        with (self.dir / "m.gguf").open("ab") as handle:
+            handle.truncate(6 << 30)                            # sparse, takes no space
+        row = ops.ModelRow("m", path=str(self.dir / "m.gguf"))
+        self.assertEqual(ops.context_note(row, 8192, machine(vram=8192))[0], True)
+        self.assertNotIn("may not start", ops.context_note(row, 8192, machine(vram=8192))[1])
+        self.assertIn("may not start", ops.context_note(row, 131072, machine(vram=8192))[1])
+        self.assertEqual(ops.context_note(row, 200000, machine(vram=8192)), (False, "This model goes up to 131072."))
+        self.assertFalse(ops.context_note(row, 0, machine())[0])
+
+
+class ProgressTests(Sandbox):
+    def test_the_line_always_fits(self):
+        for width in (20, 40, 60, 79, 118, 300):
+            for total in (None, 7 << 30):
+                for rate in (None, 0.0, 41e6):
+                    p = progress.Progress("gemma-4-12b-it-Q4_K_M.gguf", 3 << 30, total, rate)
+                    parts = progress.layout(p, width)
+                    if width >= 40:
+                        self.assertLessEqual(len("  ".join((parts[0], parts[1] + parts[2], parts[3]))), width, parts)
+        label, filled, empty, numbers = progress.layout(progress.Progress("m.gguf", 50, 100, 10), 79)
+        self.assertAlmostEqual(len(filled), len(empty), delta=1)
+        self.assertIn(" 50%", numbers)
+        self.assertIn("0:05 left", numbers)
+
+    def test_a_dropped_download_continues_and_reports(self):
+        data = b"GGUF" + os.urandom(3 << 20)
+        asked = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_HEAD(self):
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("X-Linked-Etag", f'"{hashlib.sha256(data).hexdigest()}"')
+                self.end_headers()
+
+            def do_GET(self):
+                start = int((self.headers.get("Range") or "bytes=0-")[6:-1])
+                asked.append(start)
+                self.send_response(206 if start else 200)
+                self.send_header("Content-Length", str(len(data) - start))
+                self.end_headers()
+                self.wfile.write(data[start:] if start else data[:1 << 20])    # the first try is cut off
+
+            def log_message(self, *args):
+                pass
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        seen, log = [], []
+        with patch.object(progress.Meter, "EVERY", 0), patch.object(manage.time, "sleep"):
+            path = manage.download_gguf(f"http://127.0.0.1:{server.server_port}/m.gguf", str(self.dir), log.append,
+                                        report=lambda p: seen.append(p and (p.label, p.done, p.total)))
+        self.assertEqual(Path(path).read_bytes(), data, log)
+        self.assertEqual(asked, [0, 1 << 20])
+        self.assertIn(("m.gguf", len(data), len(data)), seen)
+        self.assertIn(("checking the file", len(data), len(data)), seen)
+        self.assertIsNone(seen[-1])                             # the bar is taken away
 
 
 class GGUFTests(Sandbox):
