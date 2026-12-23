@@ -1,6 +1,7 @@
 """Read the metadata header of a GGUF file (no tensors, standard library only)."""
 from __future__ import annotations
 
+import functools
 import struct
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,6 +15,7 @@ _SCALARS = {
 _STRING, _ARRAY = 8, 9
 MAX_KEYS = 100_000
 MAX_STRING = 1 << 24
+MAX_LAYERS = 1024
 
 
 @dataclass
@@ -30,6 +32,7 @@ class ModelInfo:
     kv_heads: int | None = None
     key_length: int | None = None
     file_bytes: int = 0
+    can_think: bool = False  # the chat template has a switch for thinking
     metadata: dict[str, Any] = field(default_factory=dict)
 
     @property
@@ -76,12 +79,14 @@ def _value(handle: BinaryIO, kind: int, keep: bool) -> Any:
     if kind == _ARRAY:
         item_kind = _read(handle, "<I")
         count = _read(handle, "<Q")
+        if item_kind in _SCALARS and count <= MAX_LAYERS:       # one number per layer
+            return [_read(handle, _SCALARS[item_kind]) for _ in range(count)]
         if item_kind in _SCALARS:  # skip fixed-size arrays in one seek
             handle.seek(struct.calcsize(_SCALARS[item_kind]) * count, 1)
         else:
             for _ in range(count):
                 _value(handle, item_kind, False)
-        return None  # arrays (vocabularies, per-layer lists) are not kept
+        return None  # vocabularies are not kept
     raise ValueError(f"unknown GGUF value type {kind}")
 
 
@@ -138,5 +143,17 @@ def model_info(path: str | Path) -> ModelInfo:
         kv_heads=number("attention.head_count_kv"),
         key_length=number("attention.key_length"),
         file_bytes=split_size(path),
+        can_think="enable_thinking" in str(metadata.get("tokenizer.chat_template", "")),
         metadata={k: v for k, v in metadata.items() if not k.startswith("tokenizer.")},
     )
+
+
+def cached_info(path: str | Path) -> ModelInfo:
+    """model_info, remembered until the file changes."""
+    stat = Path(path).stat()
+    return _cached(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+@functools.lru_cache(maxsize=64)
+def _cached(path: str, _changed: int, _size: int) -> ModelInfo:
+    return model_info(path)

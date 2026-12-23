@@ -52,6 +52,8 @@ class ServerFeatures:
     fit: bool = True
     ngram_mod: bool = True
     n_cpu_moe: bool = True
+    reasoning: bool = True          # --reasoning on|off
+    draft_mtp: bool = True          # helper models
 
     @classmethod
     def from_help(cls, text: str) -> "ServerFeatures":
@@ -61,6 +63,8 @@ class ServerFeatures:
             fit=bool(re.search(r"--fit\b", text)),
             ngram_mod="ngram-mod" in text,
             n_cpu_moe="--n-cpu-moe" in text,
+            reasoning=bool(re.search(r"--reasoning\s", text)),
+            draft_mtp="draft-mtp" in text,
         )
 
 
@@ -238,13 +242,39 @@ COMPUTE_MB = 600          # compute buffers, roughly
 UNKNOWN_MOE_LAYERS = 48
 
 
+# Which layers look at the whole context, where the file doesn't say: every n-th one.
+_WHOLE_CONTEXT_EVERY = {"gemma2": 2, "gemma3": 6, "gpt-oss": 2}
+SERVER_SLOTS, UBATCH = 4, 512       # llama-server's defaults
+
+
 def estimate_kv_mb(info: gguf.ModelInfo, ctx: int, kv_quant: bool = True) -> int:
-    """Size of the attention cache for this context."""
+    """
+    Size of the attention cache for this context. In many models most layers only see
+    the last few hundred tokens, or keep no cache at all, which makes a long context cheap.
+    """
     if not info.layers or not info.embedding or not info.heads:
         return max(512, ctx // 16)
-    head_size = info.key_length or info.embedding // info.heads
-    values = 2 * info.layers * ctx * head_size * (info.kv_heads or info.heads)
-    return math.ceil(values * (1.0625 if kv_quant else 2) / 1024 / 1024)
+
+    def fact(key: str):
+        return info.metadata.get(f"{info.architecture}.{key}")
+    kv_heads = fact("attention.head_count_kv")
+    heads = kv_heads if isinstance(kv_heads, list) and len(kv_heads) == info.layers else \
+        [info.kv_heads or info.heads] * info.layers
+    whole = [True] * info.layers
+    window, pattern = fact("attention.sliding_window"), fact("attention.sliding_window_pattern")
+    every = pattern if isinstance(pattern, int) and pattern > 1 else _WHOLE_CONTEXT_EVERY.get(info.architecture)
+    if window and isinstance(pattern, list) and len(pattern) == info.layers:
+        whole = [not short for short in pattern]
+    elif window and every:
+        whole = [(layer + 1) % every == 0 for layer in range(info.layers)]
+    window_cells = min(ctx, int(window or 0) * SERVER_SLOTS + UBATCH)
+    size = info.key_length or info.embedding // info.heads
+    window_size = fact("attention.key_length_swa") or size
+    cached = info.layers - int(fact("attention.shared_kv_layers") or 0)
+    interval = int(fact("full_attention_interval") or 1)         # the other layers are recurrent
+    values = sum(2 * heads[layer] * (size * ctx if whole[layer] else window_size * window_cells)
+                 for layer in range(cached) if (layer + 1) % interval == 0)
+    return math.ceil(values * (1.0625 if kv_quant else 2) / 1024 / 1024) + (300 if interval > 1 else 0)
 
 
 def estimate_n_cpu_moe(need_mb: int, layers: int | None, budget_mb: int) -> int | None:

@@ -17,6 +17,8 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -349,10 +351,52 @@ def split_parts(filename: str) -> list[str]:
             for n in range(1, int(match.group(2)) + 1)]
 
 
+def _is_helper(filename: str) -> bool:
+    """A draft model (MTP) that only works next to its big model."""
+    folder, _, name = filename.lower().rpartition("/")
+    return name.startswith("mtp-") or folder.split("/")[-1] == "mtp"
+
+
+_QUANT = re.compile(r"[-._](?:UD[-_])?(?:I?Q\d\w*|BF16|F16|F32|MXFP4\w*)$", re.IGNORECASE)
+
+
+def find_helper(model_path: str) -> HFGGUFFile | None:
+    """
+    The draft model published for this model, in a repository of exactly the same name:
+    a helper made for another model does not work.
+    """
+    base = _QUANT.sub("", _PART.sub(".gguf", Path(model_path).name).removesuffix(".gguf"))
+    if not re.search(r"\d", base):
+        return None
+    found = _hf_get_json(f"{HF_API_BASE}/models?" + urllib.parse.urlencode(
+        {"search": base, "filter": "gguf", "sort": "downloads", "direction": "-1", "limit": 20, "full": "true"}))
+    best: tuple[bool, int, HFGGUFFile] | None = None
+    for model in found if isinstance(found, list) else []:
+        repo = str(model.get("id") or "")
+        if re.sub(r"-GGUF$", "", repo.rpartition("/")[2], flags=re.I).lower() != base.lower():
+            continue
+        names = [str(s.get("rfilename")) for s in model.get("siblings") or []]
+        if not any(_is_helper(n) and n.lower().endswith(".gguf") for n in names):
+            continue
+        quoted, revision = urllib.parse.quote(repo, safe="/"), str(model.get("sha") or "main")
+        detail = _hf_get_json(f"{HF_API_BASE}/models/{quoted}?blobs=true")
+        for item in detail.get("siblings") or []:
+            name, size = str(item.get("rfilename")), item.get("size")
+            if not (_is_helper(name) and name.lower().endswith(".gguf") and isinstance(size, int)):
+                continue
+            url = f"{HF_BASE}/{quoted}/resolve/{urllib.parse.quote(revision, safe='')}/{urllib.parse.quote(name)}"
+            rank = (not repo.startswith("unsloth/"), size, HFGGUFFile(repo, name, url, revision, size))
+            if best is None or rank[:2] < best[:2]:
+                best = rank
+    return best[2] if best else None
+
+
 def _is_model_gguf(filename: str, names: set[str]) -> bool:
     """A model to offer: not a projector, and for split models the first part of a full set."""
     lower = filename.lower()
     if not lower.endswith(".gguf") or any(w in lower for w in ("mmproj", "projector", "adapter", "imatrix")):
+        return False
+    if _is_helper(lower):
         return False
     parts = split_parts(filename)
     return parts[0] == filename and all(part in names for part in parts)
@@ -646,7 +690,7 @@ def smallest_that_fits(fits, low: int, high: int, guess: int) -> int | None:
 _MOE_FLAG = ("--n-cpu-moe", "-ncmoe")
 
 
-def server_command(cmd: str, ctx: int | None = None) -> tuple[list[str] | None, str]:
+def server_command(cmd: str, ctx: int | None = None, keep_moe: bool = False) -> tuple[list[str] | None, str]:
     """
     Split a llama-swap cmd into words, ready to run with other --n-cpu-moe values.
     Returns (words, model path), or (None, why this can't be tuned).
@@ -665,7 +709,7 @@ def server_command(cmd: str, ctx: int | None = None) -> tuple[list[str] | None, 
     while i < len(words):
         word = words[i]
         value = words[i + 1] if i + 1 < len(words) else ""
-        if word in _MOE_FLAG:
+        if word in _MOE_FLAG and not keep_moe:
             i += 2
             continue
         if word in ("-m", "--model"):
@@ -677,6 +721,65 @@ def server_command(cmd: str, ctx: int | None = None) -> tuple[list[str] | None, 
         result.append(word)
         i += 1
     return (result, path) if path else (None, "this entry has no local model file (-m)")
+
+
+class OutOfMemory(RuntimeError):
+    pass
+
+
+@contextmanager
+def trial_server(command: list[str], port: int, env: dict[str, str]) -> Iterator[SwapClient]:
+    """Run a llama-server on a private port until the block ends; raises if it does not start."""
+    run_env = {**os.environ, **env}
+    for secret in ("LLAMA_API_KEY", "LLAMA_SWAP_API_KEY"):
+        run_env.pop(secret, None)
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen([w.replace("${PORT}", str(port)) for w in command], env=run_env,
+                                   stdout=output, stderr=subprocess.STDOUT)
+        try:
+            deadline = time.monotonic() + 900
+            client = SwapClient(f"http://127.0.0.1:{port}")
+            while client.health() != 200:
+                if process.poll() is not None:
+                    output.seek(0)
+                    text = output.read().decode(errors="replace")
+                    if re.search(r"out of memory|failed to allocate|unable to allocate|cudaMalloc", text, re.I):
+                        raise OutOfMemory("not enough GPU memory")
+                    raise RuntimeError("llama-server failed for another reason than memory:\n"
+                                       + "\n".join(text.strip().splitlines()[-8:]))
+                if time.monotonic() > deadline:
+                    raise RuntimeError("the model did not load within 15 minutes")
+                time.sleep(1)
+            yield client
+        finally:
+            process.terminate()
+            try:
+                process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+            time.sleep(1)
+
+
+SPEED_PROMPTS = ("Explain how a car engine works in about 300 words.",
+                 "Write a Python function that reads a CSV file and returns its rows as dictionaries.")
+
+
+def measure_speed(command: list[str], env: dict[str, str]) -> float:
+    """Tokens per second for a model's command, over an explanation and some code."""
+    with trial_server(command, free_port(), env) as client:
+        tokens = seconds = 0.0
+        for number, prompt in enumerate(("Hello", *SPEED_PROMPTS)):
+            code, body = client._post("/v1/chat/completions", {
+                "messages": [{"role": "user", "content": prompt}], "temperature": 0,
+                "max_tokens": 256 if number else 8}, timeout=900)
+            timings = json.loads(body).get("timings", {}) if code == 200 else {}
+            if not timings.get("predicted_per_second"):
+                raise RuntimeError(f"it loaded, but did not answer (HTTP {code})")
+            if number:                       # the first request only warms up
+                tokens += timings["predicted_n"]
+                seconds += timings["predicted_n"] / timings["predicted_per_second"]
+    return tokens / seconds
 
 
 def tune_moe(model_path: str, server_bin: str, ctx: int = 16384, gpu_index: int = 0,
@@ -726,47 +829,25 @@ def tune_moe(model_path: str, server_bin: str, ctx: int = 16384, gpu_index: int 
 
     def fits(n: int) -> bool:
         log(f"  {n} layers' experts in RAM: loading…")
-        run_env = {**os.environ, **(env or {}), "CUDA_VISIBLE_DEVICES": str(gpu_index),
-                   "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
-        run_env.pop("LLAMA_API_KEY", None)
-        with tempfile.TemporaryFile() as output:
-            process = subprocess.Popen(trial_command(n), env=run_env, stdout=output, stderr=subprocess.STDOUT)
-            try:
-                deadline = time.monotonic() + 900
-                client = SwapClient(f"http://127.0.0.1:{port}")
-                while client.health() != 200:
-                    if process.poll() is not None:
-                        output.seek(0)
-                        text = output.read().decode(errors="replace")
-                        if not re.search(r"out of memory|failed to allocate|unable to allocate|cudaMalloc", text, re.I):
-                            raise RuntimeError("llama-server failed for another reason than memory:\n"
-                                               + "\n".join(text.strip().splitlines()[-8:]))
-                        log("    out of memory")
-                        return False
-                    if time.monotonic() > deadline:
-                        raise RuntimeError("the model did not load within 15 minutes")
-                    time.sleep(1)
+        try:
+            with trial_server(trial_command(n), port, {**(env or {}), "CUDA_VISIBLE_DEVICES": str(gpu_index),
+                                                       "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}) as client:
                 code, body = client._post("/completion", {"prompt": "Write a short story about a lighthouse.",
                                                           "n_predict": 96, "temperature": 0}, timeout=600)
                 used = gpu_mem_used_mb(gpu_index)
-                if code != 200 or used is None or total is None:
-                    log("    loaded, but could not answer a request")
-                    return False
-                speed = json.loads(body).get("timings", {}).get("predicted_per_second")
-                result = TuneResult(n, used, total - used, speed)
-                enough = result.free_mb >= headroom_mb
-                log(f"    {result.free_mb} MiB free, {speed or 0:.1f} tokens/s" + ("" if enough else ": too tight"))
-                if enough:
-                    results[n] = result
-                return enough
-            finally:
-                process.terminate()
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    process.kill()
-                    process.wait()
-                time.sleep(1)
+        except OutOfMemory:
+            log("    out of memory")
+            return False
+        if code != 200 or used is None or total is None:
+            log("    loaded, but could not answer a request")
+            return False
+        speed = json.loads(body).get("timings", {}).get("predicted_per_second")
+        result = TuneResult(n, used, total - used, speed)
+        enough = result.free_mb >= headroom_mb
+        log(f"    {result.free_mb} MiB free, {speed or 0:.1f} tokens/s" + ("" if enough else ": too tight"))
+        if enough:
+            results[n] = result
+        return enough
 
     log(f"{Path(model_path).name}: {layers} layers, GPU {gpu_index} with {total} MiB")
     try:

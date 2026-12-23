@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import os
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
 from . import config as cfg
-from . import detect, gguf, installer, manage, swapconfig
+from . import detect, gguf, installer, manage, progress, swapconfig
 
 
 @dataclass
@@ -20,6 +21,8 @@ class ModelRow:
     gpu: str = ""
     path: str = ""
     server: bool = True             # runs llama-server, so llamactl can tune it
+    thinking: bool = True           # not switched off
+    helper: bool = False            # a draft model is in use
 
 
 def client_for(plan: installer.InstallPlan) -> manage.SwapClient | manage.ServerPool:
@@ -85,6 +88,8 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
             continue
         server = next(i for i, w in enumerate(words) if os.path.basename(w) == "llama-server")
         row.ctx = _option(words[server:], "-c", "--ctx-size")
+        flags = (swapconfig.split_command(cmd) or ("", ""))[1]
+        row.thinking, row.helper = not swapconfig.thinking_off(flags), swapconfig.uses_helper(flags)
         row.n_cpu_moe = _option(cmd.split(), "--n-cpu-moe", "-ncmoe")
         env = dict(str(e).split("=", 1) for e in entry.get("env") or [] if "=" in str(e))
         row.gpu = env.get("CUDA_VISIBLE_DEVICES", "")
@@ -112,7 +117,7 @@ def context_note(row: ModelRow, ctx: int, det: detect.Detected) -> tuple[bool, s
     if ctx < 512:
         return False, "Use at least 512."
     try:
-        info = gguf.model_info(row.path)
+        info = gguf.cached_info(row.path)
     except (OSError, ValueError):
         return True, ""
     if info.context_length and ctx > info.context_length:
@@ -127,6 +132,102 @@ def context_note(row: ModelRow, ctx: int, det: detect.Detected) -> tuple[bool, s
         return True, text
     return True, text + (" Tune it afterwards (t) to find what must stay in RAM." if info.is_moe else
                          " It may not start; if so, choose a smaller context.")
+
+
+def can_think(row: ModelRow) -> bool:
+    try:
+        return gguf.cached_info(row.path).can_think
+    except (OSError, ValueError):
+        return False
+
+
+@dataclass
+class Helper:
+    """A draft model that makes this one faster."""
+    file: manage.HFGGUFFile | None = None       # None: it is inside the model file
+
+    @property
+    def label(self) -> str:
+        return f"{manage.format_file_size(self.file.size_bytes)} download" if self.file else "built in"
+
+
+def find_helper(row: ModelRow) -> Helper | None:
+    """Looks inside the model file first, then on Hugging Face (RuntimeError if that fails)."""
+    try:
+        if gguf.cached_info(row.path).nextn_layers:
+            return Helper()
+    except (OSError, ValueError):
+        return None
+    found = manage.find_helper(row.path)
+    return Helper(found) if found else None
+
+
+def try_helper(plan: installer.InstallPlan, row: ModelRow, changes: dict, log, report: progress.Report | None,
+               ask: Callable[[str], bool]) -> str | None:
+    """
+    Get the helper and compare the model's speed with and without it, on this machine.
+    Returns what to put in the config, or None if it should stay as it was.
+    """
+    if not cfg.server_features(plan.server_bin).draft_mtp:
+        log("this llama.cpp is too old for helper models; update it with: llamactl engine")
+        return None
+    helper = find_helper(row)
+    if not helper:
+        log(f"nobody has published a helper for {Path(row.path).name}")
+        return None
+    entry = swapconfig.load(plan.config_path)["models"][row.name]
+    cmd = swapconfig.change_command(str(entry["cmd"]), helper="", **changes)
+    words, problem = manage.server_command(cmd, keep_moe=True)
+    if not words:
+        log(problem)
+        return None
+    loaded = loaded_models(plan)
+    if loaded and not ask(f"Testing the helper needs the GPU for a few minutes. This unloads {', '.join(loaded)} "
+                          "and cuts off any answer in progress."):
+        log("the helper was not tested, so it stays off")
+        return None
+    value = "built-in"
+    if helper.file:
+        path = manage.download_gguf(helper.file.url, plan.models_dir, log=log, report=report)
+        if not path:
+            return None
+        value = path
+    if loaded:
+        manage.freegpu(client_for(plan))
+    env = dict(str(e).split("=", 1) for e in entry.get("env") or [] if "=" in str(e))
+    try:
+        log("testing without the helper…")
+        before = manage.measure_speed(words, env)
+        log(f"  {before:.1f} tokens/s")
+        log("testing with the helper…")
+        faster, _ = manage.server_command(swapconfig.change_command(cmd, helper=value), keep_moe=True)
+        after = manage.measure_speed(faster or words, env)
+    except RuntimeError as error:
+        log(f"the helper does not work here, so it stays off: {error}")
+        return None
+    log(f"  {after:.1f} tokens/s, {after / before:.1f} times as fast")
+    if after < before * 1.05:
+        log("that is not worth it on this machine, so the helper stays off")
+        return None
+    return value
+
+
+def edit_model(plan: installer.InstallPlan, row: ModelRow, changes: dict, save, log=print,
+               report: progress.Report | None = None, ask: Callable[[str], bool] = lambda question: True) -> bool:
+    """
+    Change a model's settings: `changes` may hold ctx (int), thinking (bool) and helper
+    (bool). `save` is called with the settings to write.
+    """
+    values = {key: value for key, value in changes.items() if key != "helper"}
+    if changes.get("helper") is False:
+        values["helper"] = ""
+    elif changes.get("helper"):
+        helper = try_helper(plan, row, dict(values), log, report, ask)
+        if helper:
+            values["helper"] = helper
+        elif not values:
+            return False
+    return bool(save(**values))
 
 
 def fit_note(size_bytes: int | None, det: detect.Detected) -> str:

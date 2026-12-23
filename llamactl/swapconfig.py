@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import os
 import re
+import shlex
 import subprocess
 import tempfile
 from pathlib import Path
@@ -147,23 +148,93 @@ def remove_model(path: str, name: str, swap_bin: str | None = None, env_file: st
     return _commit(path, document, f"remove model {name}", swap_bin, env_file, log, dry_run)
 
 
-def set_context(path: str, name: str, ctx: int, swap_bin: str | None = None,
-                env_file: str | None = None, log=print, dry_run: bool = False) -> bool:
-    """Change only the context length in one model's command."""
+_VALUE = r"""(?:'[^']*'|"[^"]*"|\S+)"""
+CONTEXT, THINKING = ("-c", "--ctx-size"), ("-rea", "--reasoning")
+HELPER = ("-md", "--model-draft", "--spec-draft-model")
+HELPER_LAYERS = ("-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl")
+_THINK_SETTING = re.compile(r"""(enable_thinking\\?["']?\s*:\s*)(true|false)""")
+
+
+def split_command(cmd: str) -> tuple[str, str] | None:
+    """(up to and including llama-server, its flags). In `taskset -c 0-7 llama-server -c 8192`
+    only the second -c is llama-server's."""
+    server = re.search(r"llama-server(?=[\s'\"]|$)", cmd)
+    return (cmd[:server.end()], cmd[server.end():]) if server else None
+
+
+def get_flag(flags: str, names: tuple[str, ...]) -> str:
+    found = re.search(rf"(?<!\S)(?:{'|'.join(names)})(?:\s+|=)({_VALUE})", flags)
+    return found.group(1).strip("'\"") if found else ""
+
+
+def set_flag(flags: str, names: tuple[str, ...], value: str | None) -> str:
+    """Replace, add (on a line of its own) or, with None, remove one flag. The rest stays as written."""
+    pattern = rf"(?<!\S)({'|'.join(names)})(\s+|=){_VALUE}"
+    if value is None:
+        flags = re.sub(rf"\n[ \t]*{pattern}[ \t]*(?=\n|$)", "", flags)       # alone on its line
+        return re.sub(rf"{pattern}[ \t]*", "", flags)
+    if re.search(pattern, flags):
+        return re.sub(pattern, lambda m: f"{m.group(1)}{m.group(2)}{value}", flags)
+    return flags.rstrip("\n") + f"\n{names[0]} {value}\n"
+
+
+def thinking_off(flags: str) -> bool:
+    setting = _THINK_SETTING.search(flags)
+    return get_flag(flags, THINKING) == "off" or bool(setting and setting.group(2) == "false")
+
+
+def uses_helper(flags: str) -> bool:
+    return "draft-mtp" in get_flag(flags, ("--spec-type",)).split(",")
+
+
+def change_command(cmd: str, ctx: int | None = None, thinking: bool | None = None,
+                   helper: str | None = None) -> str:
+    """
+    A model's command with other settings; None leaves one alone. `helper` is the path of
+    a draft model, "built-in" for one inside the model file, or "" for none.
+    """
+    parts = split_command(cmd)
+    if not parts:
+        raise ValueError("this entry does not run llama-server")
+    server, flags = parts
+    if ctx is not None:
+        flags = set_flag(flags, CONTEXT, str(ctx))
+    if thinking is not None and thinking == thinking_off(flags):
+        flags, found = _THINK_SETTING.subn(rf"\g<1>{str(thinking).lower()}", flags)
+        flags = set_flag(flags, THINKING, None if thinking or found else "off")
+    if helper is not None:
+        kinds = [k for k in get_flag(flags, ("--spec-type",)).split(",") if k not in ("", "none", "draft-mtp")]
+        flags = set_flag(set_flag(flags, HELPER, None), HELPER_LAYERS, None)
+        kinds += ["draft-mtp"] if helper else []
+        flags = set_flag(flags, ("--spec-type",), ",".join(kinds) or None)
+        if helper and helper != "built-in":
+            flags = set_flag(set_flag(flags, HELPER, shlex.quote(helper)), HELPER_LAYERS, "99")
+    return server + flags
+
+
+def edit_model(path: str, name: str, ctx: int | None = None, thinking: bool | None = None,
+               helper: str | None = None, swap_bin: str | None = None, env_file: str | None = None,
+               log=print, dry_run: bool = False) -> bool:
+    """Change some settings in one model's command; see change_command."""
     document = load(path)
     entry = (document.get("models") or {}).get(name)
-    cmd = str(entry.get("cmd") or "") if isinstance(entry, dict) else ""
-    # Only what follows llama-server: in `taskset -c 0-7 llama-server ...` the first -c is not ours.
-    server = re.search(r"llama-server(?=[\s'\"]|$)", cmd)
-    if not server:
-        log(f"'{name}' is not in the config" if not entry else f"'{name}' does not run llama-server")
+    if not isinstance(entry, dict) or "cmd" not in entry:
+        log(f"'{name}' is not in the config")
         return False
-    before, flags = cmd[:server.end()], cmd[server.end():]
-    flags, found = re.subn(r"(?<!\S)(-c|--ctx-size)(\s+|=)\S+", lambda m: f"{m.group(1)}{m.group(2)}{ctx}", flags)
-    new = before + flags if found else cmd.rstrip("\n") + f"\n-c {ctx}\n"
+    try:
+        new = change_command(str(entry["cmd"]), ctx, thinking, helper)
+    except ValueError as error:
+        log(f"'{name}': {error}")
+        return False
+    if new == str(entry["cmd"]):
+        log(f"{name} already has these settings")
+        return True
     entry["cmd"] = LiteralScalarString(new) if "\n" in new else new
-    log(f"{name}: context {ctx}")
-    return _commit(path, document, f"context of {name}: {ctx}", swap_bin, env_file, log, dry_run)
+    what = ", ".join([f"context {ctx}"] * (ctx is not None)
+                     + [f"thinking {'on' if thinking else 'off'}"] * (thinking is not None)
+                     + [f"helper model {'on' if helper else 'off'}"] * (helper is not None))
+    log(f"{name}: {what}")
+    return _commit(path, document, f"{name}: {what}", swap_bin, env_file, log, dry_run)
 
 
 def set_n_cpu_moe(path: str, name: str, value: int, swap_bin: str | None = None,

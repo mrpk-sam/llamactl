@@ -59,7 +59,7 @@ off the network.
 | `models list` | Configured models. |
 | `models search <words>` | Search Hugging Face for GGUF models. |
 | `models add <file, link or words>` | Add a model, downloading it if needed. |
-| `models edit <name> --ctx 32768` | Change its context length. |
+| `models edit <name>` | Change its context length (`--ctx 32768`), `--thinking on\|off` or `--helper on\|off`. |
 | `models remove <name>` | Remove it from the config. The file is kept. |
 | `models check [names]` | Load each model and ask it something. |
 | `tune <name>` | Find the fastest setting for a mixture-of-experts model that is larger than the GPU. |
@@ -79,7 +79,7 @@ for the current tab are listed at the bottom.
 
 - **1 Overview**: GPU and RAM use, what is loaded, and any problem worth knowing about.
   `k` shows the address and the API key for other programs.
-- **2 Models**: `Enter` loads a model, `a` adds one, `e` changes its context length, `t` tunes, `d` removes, `c` checks
+- **2 Models**: `Enter` loads a model, `a` adds one, `e` changes its settings, `t` tunes, `d` removes, `c` checks
   them all, `u` unloads the GPUs.
 - **3 Setup**: `p` shows the plan, `i` installs, `z` undoes the last change.
 - **4 Chat**: talk to a model. Under each answer: tokens per second, how fast it read the
@@ -102,6 +102,11 @@ experts, how many layers it has and what context it was trained for.
 
 Useful options: `--ctx 32768`, `--gpu 1` (use one card only), `--speculative` (faster
 for code and edits), `--mmproj file.gguf` (image input), `--name`.
+
+Some models, such as Gemma 4, have a small **helper model** that guesses the next words
+while the big one checks them: the same quality, often much faster. `llamactl models edit
+<name> --helper on` (or `e` in the interface) downloads the right one, compares the speed
+with and without it on your GPUs, and keeps it only if it is faster.
 
 Downloads continue after an interruption and are checked against Hugging Face's checksum.
 For gated models, set `HF_TOKEN` (`sudo HF_TOKEN=hf_... llamactl models add ...`).

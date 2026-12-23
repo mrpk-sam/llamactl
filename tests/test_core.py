@@ -476,7 +476,7 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(remove.call_args.args[1], "chat")
 
     async def test_editing_the_context(self):
-        with patch.object(swapconfig, "set_context", return_value=True) as change:
+        with patch.object(swapconfig, "edit_model", return_value=True) as change:
             async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
                 await pilot.press("2")
                 await pilot.pause(0.3)
@@ -488,7 +488,8 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 change.assert_not_called()              # chat is loaded, so it asks first
                 await pilot.press("y")
                 await pilot.pause(0.3)
-                self.assertEqual(change.call_args.args[1:], ("chat", 32768))
+                self.assertEqual((change.call_args.args[1], change.call_args.kwargs["ctx"]), ("chat", 32768))
+                self.assertNotIn("helper", change.call_args.kwargs)
 
     async def chat_app(self, pilot, server):
         patcher = patch.object(self.app.ops, "client_for", lambda plan: server.client)
@@ -640,10 +641,10 @@ class ContextTests(Sandbox):
                         "  c:\n    cmd: python serve.py -c 1\n")
         before = path.read_text()
         for name in ("a", "b"):
-            self.assertTrue(swapconfig.set_context(str(path), name, 32768, log=self.log.append), self.log)
+            self.assertTrue(swapconfig.edit_model(str(path), name, 32768, log=self.log.append), self.log)
         self.assertEqual(path.read_text(), before.replace("-c 8192", "-c 32768").replace("=4096", "=32768"))
-        self.assertFalse(swapconfig.set_context(str(path), "c", 32768, log=self.log.append))
-        self.assertFalse(swapconfig.set_context(str(path), "missing", 32768, log=self.log.append))
+        self.assertFalse(swapconfig.edit_model(str(path), "c", 32768, log=self.log.append))
+        self.assertFalse(swapconfig.edit_model(str(path), "missing", 32768, log=self.log.append))
 
     def test_says_what_a_context_costs(self):
         write_gguf(self.dir / "m.gguf", "gemma4", block_count=40, context_length=131072, embedding_length=4096)
@@ -655,6 +656,113 @@ class ContextTests(Sandbox):
         self.assertIn("may not start", ops.context_note(row, 131072, machine(vram=8192))[1])
         self.assertEqual(ops.context_note(row, 200000, machine(vram=8192)), (False, "This model goes up to 131072."))
         self.assertFalse(ops.context_note(row, 0, machine())[0])
+
+
+class CacheSizeTests(unittest.TestCase):
+    def test_matches_what_llama_server_really_uses(self):
+        """Sizes measured with llama.cpp b13418 and a q8_0 cache."""
+        def info(arch, layers, embedding, heads, kv, key, **facts):
+            return gguf.ModelInfo(arch, layers=layers, embedding=embedding, heads=heads, key_length=key,
+                                  kv_heads=kv if isinstance(kv, int) else None,
+                                  metadata={f"{arch}.attention.{k}": v for k, v in {"head_count_kv": kv, **facts}.items()})
+        short = [(i + 1) % 6 != 0 for i in range(48)]
+        for model, at_16k, at_64k in (
+                (info("gemma4", 48, 3840, 16, [8 if s else 1 for s in short], 512, sliding_window=1024,
+                      sliding_window_pattern=short, key_length_swa=256, shared_kv_layers=0), 901, 1309),
+                (info("gemma3", 34, 2560, 8, 4, 256, sliding_window=1024), 448, 958),
+                (info("gpt-oss", 24, 2880, 64, 8, 64, sliding_window=128), 217, 829)):
+            self.assertAlmostEqual(config.estimate_kv_mb(model, 16384), at_16k, delta=2)
+            self.assertAlmostEqual(config.estimate_kv_mb(model, 65536), at_64k, delta=2)
+        qwen = info("qwen35", 32, 4096, 16, 4, 256)
+        qwen.metadata["qwen35.full_attention_interval"] = 4
+        self.assertAlmostEqual(config.estimate_kv_mb(qwen, 65536), 1088 + 300, delta=2)
+
+
+class HelperTests(Sandbox):
+    CMD = "/x/llama-server\n-m /m.gguf\n--port ${PORT}\n-ngl 99 -c 8192\n"
+
+    def test_switches_go_on_and_off_without_a_trace(self):
+        change = swapconfig.change_command
+        for cmd in (self.CMD, "/x/llama-server -m /m.gguf --port ${PORT}\n"):
+            quiet = change(cmd, thinking=False)
+            self.assertIn("--reasoning off", quiet.replace("-rea off", "--reasoning off"))
+            self.assertEqual(change(quiet, thinking=True), cmd)
+            self.assertEqual(change(quiet, thinking=False), quiet)
+            fast = change(cmd, helper="/a b/mtp-x.gguf")
+            self.assertIn("-md '/a b/mtp-x.gguf'", fast)
+            self.assertTrue(swapconfig.uses_helper(fast.split("llama-server", 1)[1]))
+            self.assertEqual(change(fast, helper=""), cmd)
+            self.assertNotIn("-md", change(cmd, helper="built-in"))
+        both = change(self.CMD + "--spec-type ngram-mod\n", helper="/h.gguf")
+        self.assertIn("--spec-type ngram-mod,draft-mtp", both)
+        self.assertEqual(change(both, helper=""), self.CMD + "--spec-type ngram-mod\n")
+
+    def test_thinking_set_through_the_template(self):
+        cmd = """/x/llama-server -m /m.gguf --chat-template-kwargs '{"enable_thinking":false}' -c 1"""
+        self.assertTrue(swapconfig.thinking_off(cmd.split("llama-server")[1]))
+        self.assertEqual(swapconfig.change_command(cmd, thinking=True), cmd.replace("false", "true"))
+        self.assertEqual(swapconfig.change_command(cmd, thinking=False), cmd)
+
+    def test_finds_only_the_helper_of_the_same_model(self):
+        def repo(name, *files):
+            return {"id": name, "sha": "abc", "siblings": [{"rfilename": f, "size": s} for f, s in files]}
+        repos = [repo("other/gemma-4-12b-it-GGUF", ("mtp-gemma-4-12b-it.gguf", 1)),
+                 repo("unsloth/gemma-4-12b-it-qat-GGUF", ("MTP/mtp-gemma-4-12B-it-Q4_0.gguf", 2)),
+                 repo("unsloth/gemma-4-12b-it-GGUF", ("MTP/README.md", 1), ("MTP/mtp-gemma-4-12b-it-F16.gguf", 9),
+                      ("MTP/mtp-gemma-4-12b-it-Q8_0.gguf", 5), ("gemma-4-12b-it-Q4_K_M.gguf", 100))]
+
+        def api(url, timeout=20):
+            return repos if "/models?" in url else next(r for r in repos if f"/models/{r['id']}?" in url)
+        with patch.object(manage, "_hf_get_json", api):
+            for name in ("gemma-4-12b-it-Q4_K_M", "gemma-4-12b-it-UD-Q4_K_XL", "gemma-4-12b-it-BF16"):
+                self.assertEqual(manage.find_helper(f"/m/{name}.gguf").url,
+                                 "https://huggingface.co/unsloth/gemma-4-12b-it-GGUF/resolve/abc/MTP/mtp-gemma-4-12b-it-Q8_0.gguf")
+            self.assertIn("qat", manage.find_helper("/m/gemma-4-12B-it-qat-UD-Q4_K_XL.gguf").repo_id)
+            self.assertIsNone(manage.find_helper("/m/gemma-4-12b-heretic-Q4_K_M.gguf"))
+        self.assertFalse(manage._is_model_gguf("MTP/mtp-gemma-4-12b-it-Q8_0.gguf", {"MTP/mtp-gemma-4-12b-it-Q8_0.gguf"}))
+        self.assertTrue(manage._is_model_gguf("Qwythos-9B-MTP-Q5_K_M.gguf", {"Qwythos-9B-MTP-Q5_K_M.gguf"}))
+
+    def edit(self, speeds, changes, loaded=(), ask=lambda question: True):
+        config_path = self.dir / "c.yaml"
+        config_path.write_text("models:\n  a:\n    cmd: /x/llama-server -m /m.gguf --port ${PORT} -c 8192 --n-cpu-moe 4\n")
+        plan = installer.InstallPlan(config_path=str(config_path))
+        self.saved, self.ran = [], []
+
+        def measure(command, env):
+            self.ran.append(command)
+            speed = speeds.pop(0)
+            if isinstance(speed, Exception):
+                raise speed
+            return speed
+        with patch.object(ops, "find_helper", return_value=ops.Helper(manage.HFGGUFFile("r", "h.gguf", "u", "s", 1))), \
+             patch.object(manage, "download_gguf", return_value="/h.gguf"), patch.object(manage, "freegpu") as self.freed, \
+             patch.object(manage, "measure_speed", measure), patch.object(ops, "loaded_models", return_value=list(loaded)):
+            return ops.edit_model(plan, ops.ModelRow("a", path="/m.gguf"), changes, lambda **v: self.saved.append(v) or True,
+                                  self.log.append, ask=ask)
+
+    def test_the_helper_is_kept_only_if_it_is_faster_here(self):
+        self.assertTrue(self.edit([20.0, 40.0], {"helper": True, "ctx": 4096}))
+        self.assertEqual(self.saved, [{"ctx": 4096, "helper": "/h.gguf"}])
+        for command in self.ran:                                    # tested with the settings it will have
+            self.assertEqual(command[command.index("-c") + 1], "4096")
+            self.assertIn("--n-cpu-moe", command)
+        self.assertIn("/h.gguf", self.ran[1])
+        for speeds in ([20.0, 20.5], [20.0, RuntimeError("crash")], [20.0, manage.OutOfMemory("full")]):
+            self.assertFalse(self.edit(list(speeds), {"helper": True}))
+            self.assertEqual(self.saved, [])
+        self.assertTrue(self.edit([20.0, 10.0], {"helper": True, "thinking": False}))
+        self.assertEqual(self.saved, [{"thinking": False}])          # the rest is still saved
+
+    def test_wrong_switch_values_are_explained(self):
+        with patch("sys.stderr") as err, self.assertRaises(SystemExit):
+            cli.main(["models", "edit", "a", "--helper", "maybe"])
+        self.assertIn("use on or off", "".join(str(c.args[0]) for c in err.write.call_args_list))
+
+    def test_asks_before_unloading(self):
+        self.assertFalse(self.edit([], {"helper": True}, loaded=["b"], ask=lambda question: False))
+        self.freed.assert_not_called()
+        self.assertTrue(self.edit([1.0, 2.0], {"helper": True}, loaded=["b"]))
+        self.freed.assert_called_once()
 
 
 class ProgressTests(Sandbox):

@@ -29,6 +29,12 @@ def _parse_instance(value: str) -> cfg.ConcurrencyInstance:
         raise argparse.ArgumentTypeError("use GPU:PORT:NAME:PATH, e.g. 0:8081:chat:/srv/models/a.gguf") from error
 
 
+def _on_off(value: str) -> bool:
+    if value not in ("on", "off"):
+        raise argparse.ArgumentTypeError("use on or off")
+    return value == "on"
+
+
 def _plan_options(parser, instances: bool = True) -> None:
     parser.add_argument("--mode", choices=[mode.value for mode in cfg.DeploymentMode],
                         help="swap: llama-swap loads models on demand (default); "
@@ -281,11 +287,31 @@ def cmd_models(args) -> int:
         if not row:
             print(f"'{args.name}' is not in the config")
             return 1
-        fine, note = ops.context_note(row, args.ctx, det)
-        print(note or f"{args.name}: context {row.ctx or 'not set'} -> {args.ctx}")
-        if not fine or (not args.dry_run and not confirm_reload(plan, det, args)):
+        changes = {name: value for name, value in (("ctx", args.ctx), ("thinking", args.thinking),
+                                                   ("helper", args.helper)) if value is not None}
+        if not changes:
+            print("say what to change: --ctx, --thinking or --helper")
             return 1
-        ok = swapconfig.set_context(plan.config_path, args.name, args.ctx, **common)
+        if args.ctx is not None:
+            fine, note = ops.context_note(row, args.ctx, det)
+            print(note or f"{args.name}: context {row.ctx or 'not set'} -> {args.ctx}")
+            if not fine:
+                return 1
+        if args.thinking is not None and not ops.can_think(row):
+            print(f"{args.name} has no switch for thinking")
+            return 1
+        if args.dry_run and changes.get("helper"):
+            helper = ops.find_helper(row)
+            print(f"[DRY] would test a helper model ({helper.label})" if helper else "no helper model found")
+            changes.pop("helper")
+            if not changes:
+                return 0
+
+        def save(**values) -> bool:
+            return (args.dry_run or confirm_reload(plan, det, args)) and \
+                swapconfig.edit_model(plan.config_path, args.name, **values, **common)
+        ok = ops.edit_model(plan, row, changes, save, report=watched(),
+                            ask=lambda question: confirm(f"{question} Continue?", args))
         if ok and not args.dry_run:
             after_config_change(plan, det)
         return 0 if ok else 1
@@ -479,9 +505,13 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--models-dir", help="download here instead")
     add.add_argument("--dry-run", action="store_true")
     add.add_argument("-y", "--yes", action="store_true")
-    edit = ms.add_parser("edit", help="change a model's context length")
+    edit = ms.add_parser("edit", help="change a model's context length, thinking or helper model")
     edit.add_argument("name")
-    edit.add_argument("--ctx", type=int, required=True, help="new context length")
+    edit.add_argument("--ctx", type=int, help="new context length")
+    on_off = {"type": _on_off, "metavar": "on|off"}
+    edit.add_argument("--thinking", help="let the model think before it answers", **on_off)
+    edit.add_argument("--helper", help="draft with a small helper model; tested here first, kept if it is faster",
+                      **on_off)
     edit.add_argument("--dry-run", action="store_true")
     edit.add_argument("-y", "--yes", action="store_true")
     remove = ms.add_parser("remove", help="remove a model from the config; its file is kept")

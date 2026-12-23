@@ -155,7 +155,7 @@ class AddModel(ModalScreen[dict | None]):
                 if len(STATE.detected.gpus) > 1:
                     yield Select([("All GPUs", -1)] + [(f"GPU {g.index}", g.index) for g in STATE.detected.gpus],
                                  value=-1, allow_blank=False, id="gpu")
-                yield Checkbox("Speculative", id="spec", tooltip="Faster for code and edits; same answers")
+                yield Tick("Speculative", id="spec", tooltip="Faster for code and edits; same answers")
             with Horizontal(classes="buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Add", id="add", variant="primary", disabled=True)
@@ -227,8 +227,15 @@ class AddModel(ModalScreen[dict | None]):
                       "gpu": None if gpu == -1 else gpu, "speculative": self.query_one("#spec", Checkbox).value})
 
 
-class EditModel(ModalScreen[int | None]):
-    """Change a model's context length, seeing what it costs while typing."""
+class Tick(Checkbox):
+    """A checkbox that is empty when it is off; the standard one shows a dim X."""
+    @property
+    def BUTTON_INNER(self) -> str:          # noqa: N802  (Textual's name)
+        return "✓" if self.value else " "
+
+
+class EditModel(ModalScreen[dict | None]):
+    """Change a model's settings. Returns only what was changed."""
     BINDINGS = [Binding("escape", "dismiss(None)", "Cancel")]
 
     def __init__(self, row: ops.ModelRow):
@@ -241,9 +248,41 @@ class EditModel(ModalScreen[int | None]):
             yield Label("Context length, in tokens")
             yield Input(self.row.ctx, placeholder="e.g. 32768", id="new-ctx", type="integer")
             yield Static(id="cost")
+            yield Tick("Thinking", self.row.thinking, id="thinking",
+                           tooltip="Off: quicker replies. On: better at hard questions")
+            yield Tick("Helper model", self.row.helper, id="helper", disabled=not self.row.helper,
+                           tooltip="A small model that guesses ahead; the answers stay as good")
+            yield Static(id="helper-note")
             with Horizontal(classes="buttons"):
                 yield Button("Cancel", id="cancel")
                 yield Button("Save", id="save", variant="primary")
+
+    def on_mount(self):
+        self.query_one("#thinking").display = ops.can_think(self.row)
+        if self.row.helper:
+            self._note("In use. Untick to turn it off.")
+        else:
+            self._note("Looking for a helper model…")
+            self._look()
+
+    def _note(self, text: str):
+        self.query_one("#helper-note", Static).update(Text(text, DIM))
+
+    @work(thread=True, exit_on_error=False)
+    def _look(self):
+        try:
+            helper = ops.find_helper(self.row)
+            text = (f"Faster answers ({helper.label}). It is tested here first, which takes a few minutes, "
+                    "and kept only if it helps.") if helper else "Nobody has published a helper for this model."
+        except RuntimeError as error:
+            helper, text = None, str(error)
+        if self.is_attached and self.app.is_running:
+            self.app.call_from_thread(self._found, bool(helper), text)
+
+    def _found(self, helper: bool, text: str):
+        if self.is_attached:
+            self.query_one("#helper", Checkbox).disabled = not helper
+            self._note(text)
 
     def _value(self) -> int:
         text = self.query_one("#new-ctx", Input).value
@@ -251,15 +290,22 @@ class EditModel(ModalScreen[int | None]):
 
     @on(Input.Changed, "#new-ctx")
     def _changed(self):
-        fine, note = ops.context_note(self.row, self._value(), STATE.detected)
+        text = self.query_one("#new-ctx", Input).value
+        fine, note = (True, "") if not text and not self.row.ctx else \
+            ops.context_note(self.row, self._value(), STATE.detected)
         self.query_one("#cost", Static).update(Text(note, "" if fine else BAD))
         self.query_one("#save", Button).disabled = not fine
 
     @on(Input.Submitted, "#new-ctx")
     @on(Button.Pressed, "#save")
     def _save(self):
-        if not self.query_one("#save", Button).disabled:
-            self.dismiss(self._value())
+        if self.query_one("#save", Button).disabled:
+            return
+        new = {"ctx": self._value() or None, "thinking": self.query_one("#thinking", Checkbox).value,
+               "helper": self.query_one("#helper", Checkbox).value}
+        old = {"ctx": int(self.row.ctx) if self.row.ctx.isdigit() else None, "thinking": self.row.thinking,
+               "helper": self.row.helper}
+        self.dismiss({key: value for key, value in new.items() if value != old[key]})
 
     @on(Button.Pressed, "#cancel")
     def _cancel(self):
@@ -396,7 +442,7 @@ class Chat(Vertical):
     """Talk to a model and see how fast it is."""
     BINDINGS = [Binding("escape", "stop", "Stop / leave"), Binding("ctrl+n", "new", "New chat")]
     # These need the GPU for themselves.
-    CONFLICTS = ("tuning", "installing", "unloading", "undoing", "checking models")
+    CONFLICTS = ("tuning", "testing", "installing", "unloading", "undoing", "checking models")
 
     def __init__(self):
         super().__init__()
@@ -570,7 +616,9 @@ class LlamactlApp(App):
     .dialog .buttons { margin-top: 1; align-horizontal: right; }
     .title { text-style: bold; color: $primary; }
     #results { height: 1fr; min-height: 5; max-height: 16; }
-    #cost { height: auto; min-height: 2; color: $text-muted; }
+    #cost { height: auto; min-height: 1; color: $text-muted; }
+    #helper-note { height: auto; min-height: 2; padding: 0 1; }
+    EditModel Checkbox { border: none; padding: 0; height: 1; }
     #hint { color: $text-muted; height: auto; }
     #options { height: auto; }
     #options Input { width: 1fr; }
@@ -851,9 +899,17 @@ class LlamactlApp(App):
         if not row.server:
             self.notify(f"{row.name} does not run llama-server, so llamactl can't edit it.", severity="warning")
             return
-        self.push_screen(EditModel(row), lambda ctx: self.start(f"changing {row.name}", lambda emit: self._save(
-            emit, lambda **k: swapconfig.set_context(STATE.plan.config_path, row.name, ctx, **k)))
-            if ctx and str(ctx) != row.ctx else None)
+
+        def edit(changes: dict | None):
+            if not changes:
+                return
+            name = f"testing a helper for {row.name}" if changes.get("helper") else f"changing {row.name}"
+            self.start(name, lambda emit: ops.edit_model(
+                STATE.plan, row, changes, log=emit, report=self.report,
+                ask=lambda question: self.ask(f"{question}\n\nContinue?", "Continue"),
+                save=lambda **values: self._save(emit, lambda **k: swapconfig.edit_model(
+                    STATE.plan.config_path, row.name, **values, **k))))
+        self.push_screen(EditModel(row), edit)
 
     def action_remove_model(self):
         row = self._row()
