@@ -86,7 +86,7 @@ else
   BAD="$(grep -E '^Remv |^Inst ((lib)?nvidia-|linux-(image|modules|headers|generic|signed|nvidia|oem|hwe))' <<<"$PLAN" | grep -vE '^Inst (lib)?nvidia-(cuda-|profiler|opencl|visual|ml-dev)' || true)"
   [[ -z $BAD ]] || die "stopping, because apt would remove packages or change the driver:
 $BAD
-Install CUDA 12 by hand, or use llamactl itself here: llamactl install --install-cuda"
+Install CUDA 12 by hand, or use llamactl itself here: llamactl install"
   apt-get install -y --no-install-recommends "${PACKAGES[@]}"
   [[ -x $CURRENT ]] || find_nvcc || die "no installed CUDA can build for architecture $CUDA_ARCHES"
 fi

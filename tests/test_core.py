@@ -287,8 +287,6 @@ class InstallerTests(Sandbox):
 
     def test_blocking_problems_are_found_before_anything_changes(self):
         self.assertEqual(self.problems(machine()), "")
-        self.assertIn("CUDA 13+ dropped Pascal", self.problems(machine(cuda="13.0", supports=False)))
-        self.assertEqual(self.problems(machine(cuda="13.0", supports=False), install_cuda=True), "")
         self.assertIn("no working NVIDIA GPU", self.problems(machine(count=0)))
         self.assertIn("port 8080 is already used", self.problems(machine(), port_used=True))
         self.assertIn("5 GB free", self.problems(machine(), free=5))
@@ -298,6 +296,16 @@ class InstallerTests(Sandbox):
         found = self.problems(machine(stack=self.existing()), instances=[model], mode=config.DeploymentMode.CONCURRENCY)
         for text in ("no GPU 5", "/missing.gguf", "compete for the same GPUs"):
             self.assertIn(text, found)
+
+    def test_a_missing_cuda_compiler_is_part_of_the_plan(self):
+        for det in (machine(cuda=None), machine(cuda="13.0", supports=False)):
+            self.assertEqual(self.problems(det), "")
+            with patch.object(installer.detect, "port_in_use", return_value=False), \
+                 patch.object(installer, "_free_gb", return_value=100):
+                self.assertIn("install will download", "\n".join(installer.check(self.plan(det), det).notes))
+        self.assertIn("can't build for architecture 35", self.problems(machine(arch="35", cuda=None)))
+        for command in ("install", "doctor"):
+            cli.build_parser().parse_args([command, "--install-cuda"])     # was needed in 0.2.0
 
     def test_apt_must_not_touch_the_driver_or_remove_packages(self):
         safe = "Inst nvidia-cuda-toolkit (12.0)\nInst nvidia-cuda-dev (12.0)\nInst libnvidia-ml-dev (12)\nInst cmake (3)\nInst linux-libc-dev (6)"

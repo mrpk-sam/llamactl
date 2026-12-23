@@ -38,6 +38,8 @@ LLAMA_CPP_REPO = "https://github.com/ggml-org/llama.cpp"
 FALLBACK_REF = "v1.2.0"             # used when GitHub can't be asked for the newest release
 SYSTEMD_DIR = "/etc/systemd/system"
 BUILD_DISK_GB = 12
+CUDA_ARCHES = {"50", "52", "53", "60", "61", "62", "70", "72", "75", "80", "86", "87", "89", "90",
+               "100", "101", "103", "120", "121"}      # what CUDA_VERSION can build for
 CUDA_VERSION = "12.9.1"             # the last CUDA series that builds for GTX 10xx and older
 CUDA_REDIST = "https://developer.download.nvidia.com/compute/cuda/redist/"
 CUDA_PARTS = ("cuda_nvcc", "cuda_cudart", "cuda_cccl", "cuda_nvml_dev", "libcublas", "cuda_profiler_api")
@@ -83,7 +85,6 @@ class InstallPlan:
     models: list[cfg.ModelSpec] = field(default_factory=list)
     mode: cfg.DeploymentMode = cfg.DeploymentMode.SWAP
     instances: list[cfg.ConcurrencyInstance] = field(default_factory=list)
-    install_cuda: bool = False        # may download NVIDIA's CUDA 12 compiler
     idle_cleanup: bool = False        # optional unload timer; ttl already unloads idle models
     cleanup_minutes: int = 15
     adopted: bool = False             # an existing llama-swap is being used as is
@@ -247,6 +248,11 @@ def needs_build(plan: InstallPlan) -> bool:
     return not os.access(plan.server_bin, os.X_OK)
 
 
+def unsupported_arches(plan: InstallPlan) -> list[str]:
+    """The GPU architectures that the CUDA compiler llamactl downloads can't build for."""
+    return [arch for arch in plan.cuda_arches if arch not in CUDA_ARCHES]
+
+
 def _free_gb(path: str) -> int:
     probe = Path(path)
     while not probe.exists():
@@ -291,15 +297,16 @@ def check(plan: InstallPlan, det: detect.Detected) -> Checks:
     elif build:
         if det.cuda.nvcc_present and det.cuda.supports_gpus is not False:
             c.notes.append(f"will build llama.cpp with CUDA {det.cuda.nvcc_version} ({det.cuda.nvcc_path})")
-        elif plan.install_cuda:
-            c.notes.append(f"will download NVIDIA's CUDA {CUDA_VERSION} compiler (about 1 GB) into {ENGINES_DIR}; "
-                           "the driver and other CUDA versions are left alone")
         else:
             why = (f"CUDA {det.cuda.nvcc_version} can't build for these GPUs"
-                   + ("; CUDA 13+ dropped Pascal support, you need CUDA 12.x" if pascal else "")
-                   if det.cuda.nvcc_present else "no CUDA compiler (nvcc) found")
-            c.problems.append(f"{why}. Add --install-cuda to download NVIDIA's CUDA {CUDA_VERSION} compiler; "
-                              "it goes in its own folder and leaves the driver alone")
+                   if det.cuda.nvcc_present else "no CUDA compiler found")
+            unsupported = unsupported_arches(plan)
+            if unsupported:
+                c.problems.append(f"{why}, and CUDA {CUDA_VERSION}, which llamactl can download, can't build for "
+                                  f"architecture {', '.join(unsupported)} either")
+            else:
+                c.notes.append(f"{why}: install will download NVIDIA's CUDA {CUDA_VERSION} compiler (about 1 GB) into "
+                               f"{ENGINES_DIR}; the driver and other CUDA versions are left alone")
         free = _free_gb(ENGINES_DIR)
         if free < BUILD_DISK_GB:
             c.problems.append(f"only {free} GB free for the llama.cpp build; it needs about {BUILD_DISK_GB} GB")
@@ -439,9 +446,16 @@ def adapt_cuda_headers(root: Path, libc: str | None = None) -> int:
 
 
 def step_cuda(plan: InstallPlan, r: Runner) -> StepResult:
-    """NVIDIA's own compiler archives, checked and unpacked in a folder of their own."""
     if not needs_build(plan):
         return StepResult("cuda", True, True, "nothing to build")
+    return ensure_cuda(plan, r)
+
+
+def ensure_cuda(plan: InstallPlan, r: Runner) -> StepResult:
+    """
+    Use a compiler that can build for these GPUs. If there is none, download NVIDIA's own
+    archives, check them and unpack them in a folder of their own.
+    """
     toolkit = detect.detect_cuda_toolkit(plan.cuda_arches)
     if toolkit.nvcc_path and toolkit.supports_gpus is not False:
         plan.nvcc_path = toolkit.nvcc_path

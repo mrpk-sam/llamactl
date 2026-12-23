@@ -37,11 +37,10 @@ sudo llamactl models add "Qwen3 4B"      # search Hugging Face, pick one, downlo
 sudo llamactl status
 ```
 
-If `doctor` says no CUDA compiler can build for your GPUs, use
-`sudo llamactl install --install-cuda`. It downloads NVIDIA's CUDA 12.9 compiler (about
-1 GB, checksums verified) into its own folder, next to any other CUDA version. GTX 10xx
-(Pascal) cards need this when the machine has CUDA 13, which can no longer build for
-them. Pascal also needs NVIDIA driver 580 or older.
+If the machine has no CUDA compiler that can build for your GPUs, `install` adds one to its
+plan: NVIDIA's CUDA 12.9 compiler (about 1 GB, checksums verified), in its own folder next
+to any other CUDA version. GTX 10xx (Pascal) cards need this even when the machine has CUDA
+13, which can no longer build for them. Pascal also needs NVIDIA driver 580 or older.
 
 The first install compiles llama.cpp, which takes 5 to 30 minutes. If your SSH connection
 drops, it carries on; the output is in `/var/log/llamactl/`.

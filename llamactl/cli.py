@@ -42,17 +42,16 @@ def _plan_options(parser, instances: bool = True) -> None:
         parser.add_argument("--listen", metavar="ADDRESS:PORT", help="llama-swap address (default 0.0.0.0:8080)")
         parser.add_argument("--engine", metavar="VERSION", dest="engine_ref",
                             help="llama.cpp release to build (default: newest release)")
-        parser.add_argument("--install-cuda", action="store_true",
-                            help="download NVIDIA's CUDA 12 compiler if none here can build for these GPUs")
+        # Not needed since 0.2.1: install does this by itself. Still accepted.
+        parser.add_argument("--install-cuda", action="store_true", help=argparse.SUPPRESS)
         parser.add_argument("--idle-cleanup", action="store_true",
                             help="also add a timer that unloads models when all GPUs are idle")
 
 
 def plan_from_args(args, det: detect_mod.Detected) -> inst.InstallPlan:
     values: dict = {name: getattr(args, name, None) for name in ("models_dir", "listen", "engine_ref")}
-    for flag in ("install_cuda", "idle_cleanup"):
-        if getattr(args, flag, False):
-            values[flag] = True
+    if getattr(args, "idle_cleanup", False):
+        values["idle_cleanup"] = True
     if getattr(args, "instance", None):
         values["instances"] = args.instance
         values["mode"] = cfg.DeploymentMode.CONCURRENCY
@@ -118,7 +117,12 @@ def cmd_doctor(args) -> int:
         result = inst.step_verify(plan, _ReadOnly())
         print(f"  [{'ok' if result.ok else 'PROBLEM'}] {result.message}")
         return 0 if result.ok else 1
-    print("Ready." if not checks.problems else "Not ready: fix the problems above first.")
+    if checks.problems:
+        print("Not ready: fix the problems above first.")
+    elif inst.needs_build(plan):
+        print("Ready to set up. Next: sudo llamactl install (it shows the plan and asks first)")
+    else:
+        print("Ready.")
     return 1 if checks.problems else 0
 
 
@@ -154,6 +158,18 @@ def cmd_engine(args) -> int:
     det = detect_mod.detect_all()
     plan = plan_from_args(args, det)
     plan.engine_ref = args.version
+    download = det.cuda.supports_gpus is False or not det.cuda.nvcc_present
+    if download and inst.unsupported_arches(plan):
+        print(f"no CUDA compiler here can build for these GPUs, and CUDA {inst.CUDA_VERSION} can't either")
+        return 1
+    cuda_version = inst.CUDA_VERSION if download else det.cuda.nvcc_version
+    plan.gcc_compat, package = inst.host_compiler(cuda_version, det.build.gcc_version)
+    if package:
+        print(f"CUDA {cuda_version} needs an older compiler: sudo apt install {package}")
+        return 1
+    if download:
+        print(f"No CUDA compiler here can build for these GPUs. This also downloads NVIDIA's CUDA {cuda_version} "
+              f"compiler (about 1 GB) into {inst.ENGINES_DIR}; the driver is left alone.")
     r = inst.Runner(dry_run=args.dry_run, title=f"engine {args.version}") if args.dry_run else None
     if r is None:
         need_root()
@@ -161,14 +177,12 @@ def cmd_engine(args) -> int:
             return 1
         signal.signal(signal.SIGHUP, signal.SIG_IGN)
         r = inst.Runner(dry_run=False, title=f"engine {args.version}")
-    if det.cuda.supports_gpus is False or not det.cuda.nvcc_present:
-        print("no CUDA compiler here can build for these GPUs (see: llamactl doctor)")
-        return 1
-    plan.gcc_compat, package = inst.host_compiler(det.cuda.nvcc_version, det.build.gcc_version)
-    if package:
-        print(f"CUDA {det.cuda.nvcc_version} needs an older compiler: sudo apt install {package}")
-        return 1
-    result = inst.build_engine(plan, r)
+    try:
+        result = inst.ensure_cuda(plan, r)
+    except (OSError, ValueError, KeyError) as error:
+        result = inst.StepResult("cuda", False, message=f"could not download CUDA: {error or type(error).__name__}")
+    if result.ok:
+        result = inst.build_engine(plan, r)
     print(result.message)
     if not result.ok:
         print(result.detail[-1500:])

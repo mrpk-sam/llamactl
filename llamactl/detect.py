@@ -241,7 +241,7 @@ def nvcc_candidates() -> list[str]:
     if which:
         found.append(which)
     found.append("/usr/bin/nvcc")
-    found += sorted(str(p) for p in Path("/usr/local/lib/llama.cpp").glob("cuda-*/bin/nvcc"))  # --install-cuda
+    found += sorted(str(p) for p in Path("/usr/local/lib/llama.cpp").glob("cuda-*/bin/nvcc"))  # llamactl's own
     result, seen = [], set()
     for path in found:
         if not Path(path).exists():
