@@ -248,7 +248,7 @@ class EditModel(ModalScreen[dict | None]):
 
     def __init__(self, row: ops.ModelRow):
         super().__init__()
-        self.row = row
+        self.row, self.loops = row, ops.loop_range(row)
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="dialog"):
@@ -256,6 +256,11 @@ class EditModel(ModalScreen[dict | None]):
             yield Label("Context length, in tokens")
             yield Input(self.row.ctx, placeholder="e.g. 32768", id="new-ctx", type="integer")
             yield Static(id="cost")
+            if self.loops:
+                now, most = self.loops
+                yield Label("Loops: more gives better answers, more slowly")
+                yield Select([(f"{n}" + (" (recommended)" if n == cfg.DEFAULT_LOOPS else ""), n)
+                              for n in range(1, most + 1)], value=now, allow_blank=False, id="loops")
             yield Tick("Thinking", self.row.thinking, id="thinking",
                            tooltip="Off: quicker replies. On: better at hard questions")
             yield Tick("Keep loaded", self.row.keep, id="keep",
@@ -300,11 +305,15 @@ class EditModel(ModalScreen[dict | None]):
         text = self.query_one("#new-ctx", Input).value
         return int(text) if text.isdigit() else 0
 
+    def _loops(self) -> int | None:
+        return self.query_one("#loops", Select).value if self.loops else None
+
+    @on(Select.Changed, "#loops")
     @on(Input.Changed, "#new-ctx")
     def _changed(self):
         text = self.query_one("#new-ctx", Input).value
         fine, note = (True, "") if not text and not self.row.ctx else \
-            ops.context_note(self.row, self._value(), STATE.detected)
+            ops.context_note(self.row, self._value(), STATE.detected, self._loops())
         self.query_one("#cost", Static).update(Text(note, "" if fine else BAD))
         self.query_one("#save", Button).disabled = not fine
 
@@ -313,9 +322,10 @@ class EditModel(ModalScreen[dict | None]):
     def _save(self):
         if self.query_one("#save", Button).disabled:
             return
-        new = {"ctx": self._value() or None, "thinking": self.query_one("#thinking", Checkbox).value,
+        new = {"ctx": self._value() or None, "loops": self._loops(), "thinking": self.query_one("#thinking", Checkbox).value,
                "helper": self.query_one("#helper", Checkbox).value, "keep": self.query_one("#keep", Checkbox).value}
-        old = {"ctx": int(self.row.ctx) if self.row.ctx.isdigit() else None, "thinking": self.row.thinking,
+        old = {"ctx": int(self.row.ctx) if self.row.ctx.isdigit() else None,
+               "loops": self.loops[0] if self.loops else None, "thinking": self.row.thinking,
                "helper": self.row.helper, "keep": self.row.keep}
         self.dismiss({key: value for key, value in new.items() if value != old[key]})
 
@@ -926,6 +936,16 @@ class LlamactlApp(App):
         if self._swap_only() and self.root():
             self.push_screen(AddModel(), lambda choice: self._add(choice) if choice else None)
 
+    def _engine_ready(self, path: str, emit) -> bool:
+        """Build the llama.cpp this model needs, if it needs one of its own and agrees to it."""
+        possible, question = ops.engine_question(STATE.plan, STATE.detected, path)
+        if question and (not possible or not self.ask(f"{question}\n\nBuild it?", "Build")):
+            emit(question if not possible else "not built, so the model was not added")
+            emit(f"The model file is at {path}")
+            return False
+        return not question or inst.build_missing(STATE.plan, inst.Runner(
+            False, emit, f"engine for {Path(path).name}", self.report)).ok
+
     def _add(self, choice: dict):
         def job(emit):
             source, plan = choice["source"], STATE.plan
@@ -935,8 +955,11 @@ class LlamactlApp(App):
                 return
             spec = ops.make_spec(STATE.detected, path, choice["name"], choice["ctx"], choice["gpu"],
                                  speculative=choice["speculative"])
-            features = cfg.server_features(plan.server_bin)
-            if self._save(emit, lambda **k: swapconfig.add_model(plan.config_path, spec, plan.server_bin, features, **k)) \
+            if not self._engine_ready(path, emit):
+                return
+            server = inst.server_for(plan, path)
+            features = cfg.server_features(server)
+            if self._save(emit, lambda **k: swapconfig.add_model(plan.config_path, spec, server, features, **k)) \
                     and spec.n_cpu_moe:
                 emit("Part of this model runs from RAM. Select it and press t to find its fastest setting.")
         self.start(f"adding {choice['name']}", job)

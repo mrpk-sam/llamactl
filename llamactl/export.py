@@ -212,6 +212,8 @@ def export_bundle(plan: inst.InstallPlan, out_dir: str) -> list[str]:
         errors = cfg.validate_concurrency_instances(plan.instances)
         if not plan.instances:
             errors.append("at least one concurrency instance is required")
+        errors += [f"{i.name} needs its own llama.cpp, which an exported setup can't build; use llamactl itself there"
+                   for i in plan.instances if cfg.special_engine(i.model.path)]
         if errors:
             raise ValueError("; ".join(errors))
     # A bundle describes a fresh machine, so it uses the standard paths rather than

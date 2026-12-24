@@ -39,6 +39,12 @@ class ModelInfo:
     def is_moe(self) -> bool:
         return bool(self.experts and self.experts > 1)
 
+    @property
+    def max_loops(self) -> int:
+        """How often a looped model can go through its middle layers; 0 for ordinary models."""
+        value = self.metadata.get(f"{self.architecture}.loop_conditioning.max_loops")
+        return value if isinstance(value, int) else 0
+
     def to_dict(self) -> dict:
         return {
             "architecture": self.architecture,

@@ -376,7 +376,7 @@ class InstallerTests(Sandbox):
             self.assertEqual(self.problems(det), "")
             with patch.object(installer.detect, "port_in_use", return_value=False), \
                  patch.object(installer, "_free_gb", return_value=100):
-                self.assertIn("install will download", "\n".join(installer.check(self.plan(det), det).notes))
+                self.assertIn("will download", "\n".join(installer.check(self.plan(det), det).notes))
         self.assertIn("can't build for architecture 35", self.problems(machine(arch="35", cuda=None)))
         for command in ("install", "doctor"):
             cli.build_parser().parse_args([command, "--install-cuda"])     # was needed in 0.2.0
@@ -574,6 +574,25 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((change.call_args.args[1], change.call_args.kwargs["ctx"]), ("chat", 32768))
                 self.assertTrue(change.call_args.kwargs["keep"])
                 self.assertNotIn("helper", change.call_args.kwargs)
+
+    async def test_editing_the_loops(self):
+        with patch.object(swapconfig, "edit_model", return_value=True) as change, \
+                patch.object(self.app.ops, "loop_range", return_value=(2, 4)), \
+                patch.object(self.app.ops, "loops_setting", side_effect=lambda row, n: f"dory2.num_loops=int:{n}"):
+            async with self.app.LlamactlApp().run_test(size=(80, 24)) as pilot:
+                await pilot.press("2")
+                await pilot.pause(0.3)
+                await pilot.press("e")
+                await pilot.pause(0.2)
+                save = pilot.app.screen.query_one("#save")
+                self.assertTrue(pilot.app.screen.region.contains_region(save.region))       # still fits
+                pilot.app.screen.query_one("#loops").value = 4
+                await pilot.pause(0.2)
+                save.press()
+                await pilot.pause(0.5)
+                await pilot.press("y")
+                await pilot.pause(0.3)
+                self.assertEqual(change.call_args.kwargs["loops"], "dory2.num_loops=int:4")
 
     async def test_choosing_a_model_for_each_gpu(self):
         gemma = ops.ModelRow("gemma", 7 << 30, "32768", path="/m/gemma.gguf", helper=True,
@@ -814,6 +833,132 @@ class CacheSizeTests(unittest.TestCase):
         qwen = info("qwen35", 32, 4096, 16, 4, 256)
         qwen.metadata["qwen35.full_attention_interval"] = 4
         self.assertAlmostEqual(config.estimate_kv_mb(qwen, 65536), 1088 + 300, delta=2)
+
+
+def write_dory(path):
+    """A header like the real Dory file's, whose layer kinds are written as text."""
+    def text(value):
+        return struct.pack("<Q", len(value)) + value.encode()
+    kinds = "M-M-M*-" * 5 + "M-M-M-M*-" + "M-M-M-M-"
+    numbers = {"block_count": 52, "context_length": 262144, "embedding_length": 3072, "num_loops": 4,
+               "attention.head_count": 24, "attention.head_count_kv": 8, "attention.key_length": 128,
+               "input_layer_count": 14, "recurrent_layer_count": 24, "loop_conditioning.max_loops": 4}
+    items = [text(key) + struct.pack("<I", 8) + text(value) for key, value in
+             (("general.architecture", "dory2"), ("dory2.layer_pattern", kinds))]
+    items += [text(f"dory2.{key}") + struct.pack("<II", 4, value) for key, value in numbers.items()]
+    Path(path).write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))
+
+
+class DoryTests(Sandbox):
+    """A looped model that needs a llama.cpp of its own."""
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(installer, "ENGINES_DIR", str(self.dir / "engines"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.model = str(self.dir / "dory.gguf")
+        write_dory(self.model)
+        self.usual = self.server(self.dir / "usual", b"llama gemma4")
+        self.plan = installer.InstallPlan(server_bin=self.usual, cuda_arches=["61"], config_path=str(self.dir / "c.yaml"))
+        self.special = str(self.dir / "engines/dory2-c7a200958-cuda61/build/bin/llama-server")
+
+    def server(self, folder, knows):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "libllama.so.1").write_bytes(b"\0" + knows + b"\0")
+        (folder / "llama-server").write_text("#!/bin/sh\n")
+        (folder / "llama-server").chmod(0o755)
+        return str(folder / "llama-server")
+
+    def test_only_dory_uses_the_special_engine_and_only_until_the_usual_one_can(self):
+        write_gguf(self.dir / "other.gguf", "gemma4", block_count=7)
+        self.assertEqual(installer.server_for(self.plan, str(self.dir / "other.gguf")), self.usual)
+        self.assertEqual(installer.server_for(self.plan, self.model), self.special)
+        self.assertFalse(installer.needs_build(self.plan))
+        self.plan.adding = self.model
+        self.assertTrue(installer.needs_build(self.plan))
+        self.server(self.dir / "usual", b"llama dory2")
+        self.assertEqual(installer.server_for(self.plan, self.model), self.usual)
+        self.assertFalse(installer.needs_build(self.plan))
+
+    def test_building_it_leaves_the_usual_engine_alone(self):
+        ran = []
+
+        def sh(runner, command, *args, **kwargs):
+            ran.append(command)
+            if "--build" in command:
+                self.server(Path(self.special).parent, b"dory2")
+            return True, "CUDA0"
+        self.plan.adding = self.model
+        with patch.object(installer.Runner, "sh", sh), \
+                patch.object(installer, "step_packages", return_value=installer.StepResult("", True)), \
+                patch.object(installer, "step_cuda", return_value=installer.StepResult("", True)):
+            result = installer.build_missing(self.plan, installer.Runner(False, self.log.append))
+        self.assertTrue(result.ok, self.log)
+        self.assertIn("github.com/shan18/llama.cpp c7a2009584dce855eb7dece379010e89f1ceb521", " ".join(ran))
+        self.assertFalse(os.path.lexists(self.dir / "engines/current"))
+        self.assertEqual(installer.missing_engines(self.plan), [])
+        self.assertEqual(state.runs(), [])                    # nothing to undo: no file of the machine changed
+
+    def test_settings_and_loops(self):
+        spec = ops.make_spec(machine(vram=8192, count=1), self.model, ctx=65536)
+        command = spec.build_cmd(self.special)
+        for part in ("--override-kv dory2.num_loops=int:2", "--top-k 0", "--jinja", "-ngl 99"):
+            self.assertIn(part, command)
+        config.apply_type_defaults(spec, 8192)
+        self.assertEqual(spec.build_cmd(self.special), command)          # no second --override-kv
+        change = swapconfig.change_command
+        self.assertEqual(change(command, loops="dory2.num_loops=int:4"), command.replace("int:2", "int:4"))
+        self.assertIn("--override-kv a.b=int:1,dory2.num_loops=int:3",
+                      change("/x/llama-server -m m --override-kv a.b=int:1", loops="dory2.num_loops=int:3"))
+        row = ops.ModelRow("dory", path=self.model, loops=2)
+        self.assertEqual(ops.loop_range(row), (2, 4))
+        for loops in (0, 5):
+            with self.assertRaises(ValueError):
+                ops.loops_setting(row, loops)
+        with self.assertRaises(ValueError):
+            ops.loops_setting(ops.ModelRow("other", path="/none.gguf"), 2)
+
+    def test_memory_matches_what_it_really_uses(self):
+        """Total MiB on an RTX 4070 with the Q8_0 file (4183 MiB) and a q8_0 cache."""
+        info = gguf.model_info(self.model)
+        for loops, ctx, measured in ((1, 16384, 4429), (2, 16384, 4587), (4, 16384, 4901), (2, 65536, 5711), (4, 65536, 6637)):
+            estimate = 4183 + config.COMPUTE_MB + config.estimate_kv_mb(info, ctx, loops=loops)
+            self.assertTrue(measured <= estimate <= measured + 800, (loops, ctx, estimate))
+
+    def test_one_model_per_gpu_gets_its_own_engine(self):
+        dory = config.make_instance(0, 8081, "dory", self.model, flags=["--override-kv", "dory2.num_loops=int:4"])
+        write_gguf(self.dir / "other.gguf", "gemma4", block_count=7)
+        other = config.make_instance(1, 8082, "other", str(self.dir / "other.gguf"))
+        for item in (dory, other):
+            item.gpu_vram_mb = 8192
+        self.plan.mode, self.plan.instances = config.DeploymentMode.CONCURRENCY, [dory, other]
+        self.plan.server_env_file = str(self.dir / "server.env")
+        self.assertEqual([e.architecture for e in installer.missing_engines(self.plan)], ["dory2"])
+        with patch.object(installer.Runner, "sh", return_value=(True, "")), patch.object(installer, "_is_on", return_value=False), \
+                patch.object(state.Run, "unit"):
+            installer.step_instances(self.plan, installer.Runner(False, self.log.append))
+        units = [(self.dir / f"units/llamactl-server-gpu{n}.service").read_text() for n in (0, 1)]
+        self.assertIn(f"ExecStart={self.special} ", units[0])
+        self.assertEqual(units[0].count("num_loops=int:4"), 1)
+        self.assertIn(f"ExecStart={self.usual} ", units[1])
+        with self.assertRaises(ValueError):
+            export.export_bundle(self.plan, str(self.dir / "out"))
+
+    def test_adding_asks_before_building(self):
+        (self.dir / "c.yaml").write_text(LIVE_CONFIG)
+        with patch.object(cli.detect_mod, "detect_all", return_value=machine()), patch.object(cli.os, "geteuid", return_value=0), \
+                patch.object(installer, "build_plan", return_value=self.plan), patch.object(cli.sys.stdin, "isatty", return_value=False), \
+                patch.object(installer, "_free_gb", return_value=100), patch("builtins.print") as out, \
+                patch.object(installer, "build_missing") as build:
+            self.assertEqual(cli.main(["models", "add", self.model]), 1)
+            build.assert_not_called()
+            self.assertIn("need their own llama.cpp", " ".join(str(c.args[0]) for c in out.call_args_list if c.args))
+            self.assertEqual((self.dir / "c.yaml").read_text(), LIVE_CONFIG)
+            build.return_value = installer.StepResult("engine", True)
+            self.assertEqual(cli.main(["models", "add", self.model, "--yes", "--loops", "4", "--name", "dory"]), 0)
+        entry = parse((self.dir / "c.yaml").read_text())["models"]["dory"]["cmd"]
+        self.assertTrue(entry.startswith(self.special))
+        self.assertIn("num_loops=int:4", entry)
 
 
 class HelperTests(Sandbox):

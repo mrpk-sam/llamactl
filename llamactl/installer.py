@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import mmap
 import os
 import re
 import shlex
@@ -88,6 +89,7 @@ class InstallPlan:
     idle_cleanup: bool = False        # optional unload timer; ttl already unloads idle models
     cleanup_minutes: int = 15
     adopted: bool = False             # an existing llama-swap is being used as is
+    adding: str = ""                  # a model file about to be added; it may need its own llama.cpp
 
     @property
     def swap_url(self) -> str:
@@ -245,8 +247,49 @@ class Checks:
     notes: list[str] = field(default_factory=list)
 
 
+def can_load(server_bin: str, architecture: str) -> bool:
+    """Does this llama.cpp know this kind of model? The program or its library lists them all by name."""
+    server = Path(os.path.realpath(server_bin))
+    for path in {server, *(Path(os.path.realpath(p)) for folder in (server.parent, server.parent.parent / "lib")
+                           for p in folder.glob("libllama.so*"))}:
+        try:
+            with path.open("rb") as handle, mmap.mmap(handle.fileno(), 0, access=mmap.ACCESS_READ) as content:
+                if content.find(architecture.encode()) >= 0:
+                    return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
+def engine_folder(plan: InstallPlan, ref: str) -> Path:
+    return Path(ENGINES_DIR) / f"{ref.replace('/', '-')}-cuda{'-'.join(plan.cuda_arches or [plan.cuda_arch])}"
+
+
+def special_folder(plan: InstallPlan, engine: cfg.SpecialEngine) -> Path:
+    return engine_folder(plan, f"{engine.architecture}-{engine.commit[:9]}")
+
+
+def server_for(plan: InstallPlan, path: str) -> str:
+    """The llama-server that runs this model file: the usual one, unless it can't load this kind."""
+    engine = cfg.special_engine(path)
+    if not engine or can_load(plan.server_bin, engine.architecture):
+        return plan.server_bin
+    return str(special_folder(plan, engine) / "build/bin/llama-server")
+
+
+def missing_engines(plan: InstallPlan) -> list[cfg.SpecialEngine]:
+    """Special llama.cpp versions that this plan's models need and that are not built yet."""
+    paths = [i.model.path for i in plan.instances] if plan.mode == cfg.DeploymentMode.CONCURRENCY else []
+    found = {}
+    for path in [*paths, *([plan.adding] if plan.adding else [])]:
+        engine = cfg.special_engine(path)
+        if engine and server_for(plan, path) != plan.server_bin and not (special_folder(plan, engine) / ".llamactl-ok").exists():
+            found[engine.architecture] = engine
+    return list(found.values())
+
+
 def needs_build(plan: InstallPlan) -> bool:
-    return not os.access(plan.server_bin, os.X_OK)
+    return not os.access(plan.server_bin, os.X_OK) or bool(missing_engines(plan))
 
 
 def unsupported_arches(plan: InstallPlan) -> list[str]:
@@ -261,10 +304,39 @@ def _free_gb(path: str) -> int:
     return shutil.disk_usage(probe).free // 1024 ** 3
 
 
+def check_build(plan: InstallPlan, det: detect.Detected, c: Checks) -> None:
+    """Can this machine compile what is missing, and with what?"""
+    if not os.access(plan.server_bin, os.X_OK) and not plan.server_bin.startswith(ENGINES_DIR):
+        c.problems.append(f"the llama-server in use, {plan.server_bin}, is missing or not executable")
+        return
+    for engine in missing_engines(plan):
+        c.notes.append(f"{engine.model} models need their own llama.cpp, {engine.about}. It is built from "
+                       f"{engine.repo.removeprefix('https://')} next to the usual one, and only they use it")
+    if det.cuda.nvcc_present and det.cuda.supports_gpus is not False:
+        c.notes.append(f"will build llama.cpp with CUDA {det.cuda.nvcc_version} ({det.cuda.nvcc_path})")
+    else:
+        why = (f"CUDA {det.cuda.nvcc_version} can't build for these GPUs"
+               if det.cuda.nvcc_present else "no CUDA compiler found")
+        unsupported = unsupported_arches(plan)
+        if unsupported:
+            c.problems.append(f"{why}, and CUDA {CUDA_VERSION}, which llamactl can download, can't build for "
+                              f"architecture {', '.join(unsupported)} either")
+        else:
+            c.notes.append(f"{why}: llamactl will download NVIDIA's CUDA {CUDA_VERSION} compiler (about 1 GB) into "
+                           f"{ENGINES_DIR}; the driver and other CUDA versions are left alone")
+    free = _free_gb(ENGINES_DIR)
+    if free < BUILD_DISK_GB:
+        c.problems.append(f"only {free} GB free for the llama.cpp build; it needs about {BUILD_DISK_GB} GB")
+    if not shutil.which("apt-get") and not all(shutil.which(t) for t in ("git", "cmake", "g++")):
+        c.problems.append(f"llamactl installs build tools with apt; on {det.system.os_name or 'this system'} "
+                          "install git, cmake, a C++ compiler and OpenSSL headers yourself")
+    if (det.system.ram_available_mb or 99999) < 3000:
+        c.warnings.append("less than 3 GB of RAM is free; the build may be slow or run out of memory")
+
+
 def check(plan: InstallPlan, det: detect.Detected) -> Checks:
     c = Checks()
     stack = det.stack
-    build = needs_build(plan)
     concurrent = plan.mode == cfg.DeploymentMode.CONCURRENCY
 
     if stack.container and not concurrent:
@@ -293,29 +365,8 @@ def check(plan: InstallPlan, det: detect.Detected) -> Checks:
                               "later drivers dropped these GPUs")
 
     # Compiler, only if something has to be built
-    if build and not plan.server_bin.startswith(ENGINES_DIR):
-        c.problems.append(f"the llama-server in use, {plan.server_bin}, is missing or not executable")
-    elif build:
-        if det.cuda.nvcc_present and det.cuda.supports_gpus is not False:
-            c.notes.append(f"will build llama.cpp with CUDA {det.cuda.nvcc_version} ({det.cuda.nvcc_path})")
-        else:
-            why = (f"CUDA {det.cuda.nvcc_version} can't build for these GPUs"
-                   if det.cuda.nvcc_present else "no CUDA compiler found")
-            unsupported = unsupported_arches(plan)
-            if unsupported:
-                c.problems.append(f"{why}, and CUDA {CUDA_VERSION}, which llamactl can download, can't build for "
-                                  f"architecture {', '.join(unsupported)} either")
-            else:
-                c.notes.append(f"{why}: install will download NVIDIA's CUDA {CUDA_VERSION} compiler (about 1 GB) into "
-                               f"{ENGINES_DIR}; the driver and other CUDA versions are left alone")
-        free = _free_gb(ENGINES_DIR)
-        if free < BUILD_DISK_GB:
-            c.problems.append(f"only {free} GB free for the llama.cpp build; it needs about {BUILD_DISK_GB} GB")
-        if not shutil.which("apt-get") and not all(shutil.which(t) for t in ("git", "cmake", "g++")):
-            c.problems.append(f"llamactl installs build tools with apt; on {det.system.os_name or 'this system'} "
-                              "install git, cmake, a C++ compiler and OpenSSL headers yourself")
-        if (det.system.ram_available_mb or 99999) < 3000:
-            c.warnings.append("less than 3 GB of RAM is free; the build may be slow or run out of memory")
+    if needs_build(plan):
+        check_build(plan, det, c)
     else:
         c.notes.append(f"using the existing {plan.server_bin}")
     if det.system.machine not in (None, "x86_64", "aarch64"):
@@ -521,44 +572,70 @@ def build_jobs() -> int:
     return max(1, min((os.cpu_count() or 2) - 1, ram // 2048))
 
 
-def build_engine(plan: InstallPlan, r: Runner) -> StepResult:
-    """Build one llama.cpp version in its own folder, test it, then make it current."""
-    ref = resolve_engine_ref(plan.engine_ref)
+def build_engine(plan: InstallPlan, r: Runner, special: cfg.SpecialEngine | None = None) -> StepResult:
+    """
+    Build one llama.cpp version in its own folder and test it. The usual one then becomes
+    `current`; a special one never does, so only the models that need it use it.
+    """
+    ref, repo = (special.commit, special.repo) if special else (resolve_engine_ref(plan.engine_ref), LLAMA_CPP_REPO)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", ref):
         return StepResult("engine", False, message=f"not a valid llama.cpp version: {ref}")
-    arches = plan.cuda_arches or [plan.cuda_arch]
-    folder = Path(ENGINES_DIR) / f"{ref.replace('/', '-')}-cuda{'-'.join(arches)}"
+    name = f"for {special.model}" if special else ref
+    folder = special_folder(plan, special) if special else engine_folder(plan, ref)
     server = folder / "build/bin/llama-server"
     if not (folder / ".llamactl-ok").exists():
         if folder.exists() and not r.dry_run:
             shutil.rmtree(folder)            # left over from a build that did not finish
         q = shlex.quote(str(folder))
-        commands = [f"git init -q {q}", f"git -C {q} fetch -q --depth 1 {LLAMA_CPP_REPO} {shlex.quote(ref)}",
+        commands = [f"git init -q {q}", f"git -C {q} fetch -q --depth 1 {repo} {shlex.quote(ref)}",
                     f"git -C {q} checkout -q FETCH_HEAD"]
         commands += [f"nice -n 10 {c}" for c in cfg.render_build_commands(
-            arches, plan.nvcc_path, str(folder), plan.gcc_compat, build_jobs())]
+            plan.cuda_arches or [plan.cuda_arch], plan.nvcc_path, str(folder), plan.gcc_compat, build_jobs())]
         for command in commands:
             ok, out = r.sh(command)
             if not ok:
-                return StepResult("engine", False, message=f"building llama.cpp {ref} failed", detail=out)
+                return StepResult("engine", False, message=f"building llama.cpp {name} failed", detail=out)
     if not r.dry_run:
         ok, out = r.sh(f"{shlex.quote(str(server))} --list-devices")
         if not ok or "CUDA" not in out:
             return StepResult("engine", False, message="the new llama-server starts but finds no GPU"
                               if ok else "the new llama-server does not start", detail=out)
+        if special and not can_load(str(server), special.architecture):
+            return StepResult("engine", False, message=f"the new llama-server can't load {special.model} models")
         (folder / ".llamactl-ok").touch()
-        r.run.link(Path(ENGINES_DIR) / "current", folder.name)
-    else:
+        if not special:
+            r.run.link(Path(ENGINES_DIR) / "current", folder.name)
+    elif not special:
         r.log(f"[DRY] test it, then point {ENGINES_DIR}/current at {folder.name}")
-    return StepResult("engine", True, message=f"llama.cpp {ref} ready at {server}")
+    return StepResult("engine", True, message=f"llama.cpp {name} ready at {server}")
 
 
 def step_engine(plan: InstallPlan, r: Runner) -> StepResult:
-    if not needs_build(plan):
-        return StepResult("engine", True, True, f"keeping {plan.server_bin}")
-    if not plan.server_bin.startswith(ENGINES_DIR):
-        return StepResult("engine", False, message=f"{plan.server_bin} is used by the config but does not exist")
-    return build_engine(plan, r)
+    result = StepResult("engine", True, True, f"keeping {plan.server_bin}")
+    if not os.access(plan.server_bin, os.X_OK):
+        if not plan.server_bin.startswith(ENGINES_DIR):
+            return StepResult("engine", False, message=f"{plan.server_bin} is used by the config but does not exist")
+        result = build_engine(plan, r)
+    for special in missing_engines(plan):
+        if result.ok:
+            result = build_engine(plan, r, special)
+    return result
+
+
+def build_missing(plan: InstallPlan, r: Runner) -> StepResult:
+    """Everything needed to build what is missing, without the rest of an install."""
+    result = StepResult("engine", True, True, "nothing to build")
+    for step in (step_packages, step_cuda, step_engine):
+        try:
+            result = step(plan, r)
+        except (OSError, ValueError, KeyError) as error:
+            result = StepResult("engine", False, message=str(error) or type(error).__name__)
+        r.log(result.message)
+        if not result.ok:
+            if result.detail:
+                r.log(result.detail[-1500:])
+            break
+    return result
 
 
 def fetch(url: str, dest: Path, report: progress.Report | None = None, label: str = "", timeout: int = 60) -> None:
@@ -705,12 +782,12 @@ def step_instances(plan: InstallPlan, r: Runner) -> StepResult:
     if plan.use_api_key and not Path(plan.server_env_file).exists():
         key = swapconfig.read_env_file(plan.env_file).get("LLAMA_SWAP_API_KEY") or cfg.gen_api_key()
         r.write(plan.server_env_file, cfg.render_env_file(key, "LLAMA_API_KEY"), 0o600)
-    features = cfg.server_features(plan.server_bin)
     changed = []                             # running units that need a restart
     for instance in plan.instances:
         path = Path(SYSTEMD_DIR, instance.unit_name)
-        text = cfg.render_concurrency_unit(instance, plan.server_bin, plan.server_env_file, plan.user,
-                                           instance.gpu_vram_mb, plan.use_api_key, features)
+        server = server_for(plan, instance.model.path)
+        text = cfg.render_concurrency_unit(instance, server, plan.server_env_file, plan.user,
+                                           instance.gpu_vram_mb, plan.use_api_key, cfg.server_features(server))
         if path.exists() and path.read_text() == text:
             continue
         if path.exists():

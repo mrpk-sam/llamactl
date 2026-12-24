@@ -153,6 +153,8 @@ _VALUE = r"""(?:'[^']*'|"[^"]*"|\S+)"""
 CONTEXT, THINKING = ("-c", "--ctx-size"), ("-rea", "--reasoning")
 HELPER = ("-md", "--model-draft", "--spec-draft-model")
 HELPER_LAYERS = ("-ngld", "--gpu-layers-draft", "--n-gpu-layers-draft", "--spec-draft-ngl")
+OVERRIDE = ("--override-kv",)
+_LOOPS = re.compile(r"[\w.-]+\.num_loops=int:(\d+)")
 _THINK_SETTING = re.compile(r"""(enable_thinking\\?["']?\s*:\s*)(true|false)""")
 
 
@@ -184,15 +186,21 @@ def thinking_off(flags: str) -> bool:
     return get_flag(flags, THINKING) == "off" or bool(setting and setting.group(2) == "false")
 
 
+def loops(flags: str) -> int | None:
+    found = _LOOPS.search(flags)
+    return int(found.group(1)) if found else None
+
+
 def uses_helper(flags: str) -> bool:
     return "draft-mtp" in get_flag(flags, ("--spec-type",)).split(",")
 
 
 def change_command(cmd: str, ctx: int | None = None, thinking: bool | None = None,
-                   helper: str | None = None) -> str:
+                   helper: str | None = None, loops: str | None = None) -> str:
     """
     A model's command with other settings; None leaves one alone. `helper` is the path of
-    a draft model, "built-in" for one inside the model file, or "" for none.
+    a draft model, "built-in" for one inside the model file, or "" for none. `loops` is the
+    setting as llama-server wants it, such as "dory2.num_loops=int:2".
     """
     parts = split_command(cmd)
     if not parts:
@@ -203,6 +211,11 @@ def change_command(cmd: str, ctx: int | None = None, thinking: bool | None = Non
     if thinking is not None and thinking == thinking_off(flags):
         flags, found = _THINK_SETTING.subn(rf"\g<1>{str(thinking).lower()}", flags)
         flags = set_flag(flags, THINKING, None if thinking or found else "off")
+    if loops is not None:
+        flags, found = _LOOPS.subn(loops, flags)
+        if not found:
+            others = get_flag(flags, OVERRIDE)
+            flags = set_flag(flags, OVERRIDE, shlex.quote(f"{others},{loops}" if others else loops))
     if helper is not None:
         kinds = [k for k in get_flag(flags, ("--spec-type",)).split(",") if k not in ("", "none", "draft-mtp")]
         flags = set_flag(set_flag(flags, HELPER, None), HELPER_LAYERS, None)
@@ -250,8 +263,9 @@ def kept_loaded(document, name: str) -> bool:
 
 
 def edit_model(path: str, name: str, ctx: int | None = None, thinking: bool | None = None,
-               helper: str | None = None, keep: bool | None = None, swap_bin: str | None = None,
-               env_file: str | None = None, log=print, dry_run: bool = False) -> bool:
+               helper: str | None = None, keep: bool | None = None, loops: str | None = None,
+               swap_bin: str | None = None, env_file: str | None = None, log=print,
+               dry_run: bool = False) -> bool:
     """Change some of one model's settings; see change_command. `keep`: stay loaded."""
     document = load(path)
     entry = (document.get("models") or {}).get(name)
@@ -259,7 +273,7 @@ def edit_model(path: str, name: str, ctx: int | None = None, thinking: bool | No
         log(f"'{name}' is not in the config")
         return False
     try:
-        new = change_command(str(entry["cmd"]), ctx, thinking, helper)
+        new = change_command(str(entry["cmd"]), ctx, thinking, helper, loops)
     except ValueError as error:
         log(f"'{name}': {error}")
         return False
@@ -277,6 +291,7 @@ def edit_model(path: str, name: str, ctx: int | None = None, thinking: bool | No
         entry["ttl"] = 0 if keep else cfg.DEFAULT_TTL
         _set_preload(document, name, keep)
     what = ", ".join([f"context {ctx}"] * (ctx is not None)
+                     + [f"loops {str(loops).rpartition(':')[2]}"] * (loops is not None)
                      + [f"thinking {'on' if thinking else 'off'}"] * (thinking is not None)
                      + [f"helper model {'on' if helper else 'off'}"] * (helper is not None)
                      + ["kept loaded" if keep else f"unloaded after {cfg.DEFAULT_TTL // 60} idle minutes"] * (keep is not None))

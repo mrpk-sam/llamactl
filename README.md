@@ -59,7 +59,7 @@ off the network.
 | `models list` | Configured models. |
 | `models search <words>` | Search Hugging Face for GGUF models. |
 | `models add <file, link or words>` | Add a model, downloading it if needed. |
-| `models edit <name>` | Change its context length (`--ctx 32768`), `--thinking on\|off`, `--helper on\|off` or `--keep-loaded on\|off`. |
+| `models edit <name>` | Change its context length (`--ctx 32768`), `--thinking on\|off`, `--helper on\|off`, `--keep-loaded on\|off` or, for Dory, `--loops 1-4`. |
 | `models remove <name>` | Remove it from the config. The file is kept. |
 | `models check [names]` | Load each model and ask it something. |
 | `tune <name>` | Find the fastest setting for a mixture-of-experts model that is larger than the GPU. |
@@ -112,6 +112,14 @@ A model is unloaded after 10 idle minutes. `llamactl models edit <name> --keep-l
 `e`) loads it when the machine starts and keeps it, on all the GPUs it uses. Asking for another
 model still takes its place; it comes back the next time you use it.
 
+**Nemotron Dory 2.0** needs its own llama.cpp, because the official one can't load it yet.
+Adding a Dory file offers to build that version, the exact one NVIDIA's model page names,
+next to the usual one. Only Dory uses it. Once the official llama.cpp can load Dory,
+`llamactl engine` says so. Dory runs its middle layers one to four times for every word:
+more loops give better answers, more slowly. llamactl starts with two, as NVIDIA recommends;
+change it with `llamactl models edit <name> --loops 4` or `e`. It needs a Q8_0 or BF16 file:
+smaller ones can lose quality when looping.
+
 Downloads continue after an interruption and are checked against Hugging Face's checksum.
 For gated models, set `HF_TOKEN` (`sudo HF_TOKEN=hf_... llamactl models add ...`).
 
@@ -145,7 +153,7 @@ A model is never split over cards here; one that is too big for its card runs pa
 | Path | |
 |---|---|
 | `/opt/llamactl` | llamactl itself |
-| `/usr/local/lib/llama.cpp/<version>` | llama.cpp builds; `current` points to the one in use |
+| `/usr/local/lib/llama.cpp/<version>` | llama.cpp builds; `current` points to the one in use, `dory2-…` is Dory's own |
 | `/root/llama-swap/` | llama-swap, `config.yaml` and the API key |
 | `/srv/models` | models (`--models-dir` changes it) |
 | `/etc/llamactl/settings.json` | llamactl's settings, no secrets |

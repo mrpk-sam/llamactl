@@ -41,6 +41,34 @@ class DeploymentMode(str, Enum):
 DEFAULT_CTX = 16384
 DEFAULT_TTL = 600
 GOOGLE_GEMMA_SAMPLING = ["--temp", "1.0", "--top-p", "0.95", "--top-k", "64"]
+SAMPLING = {"dory2": ["--temp", "1.0", "--top-p", "0.95", "--top-k", "0"]}      # by architecture
+DEFAULT_LOOPS = 2                 # what NVIDIA recommends for Dory
+
+
+@dataclass(frozen=True)
+class SpecialEngine:
+    """A llama.cpp version for a kind of model that the official one can't load yet."""
+    architecture: str
+    model: str                    # what people call these models
+    repo: str
+    commit: str                   # always this exact, tested version
+    about: str
+
+
+SPECIAL_ENGINES = {engine.architecture: engine for engine in (
+    SpecialEngine("dory2", "Nemotron Dory 2.0", "https://github.com/shan18/llama.cpp",
+                  "c7a2009584dce855eb7dece379010e89f1ceb521",
+                  "the version NVIDIA's model page points to, until llama.cpp accepts it "
+                  "(github.com/ggml-org/llama.cpp/pull/32766)"),
+)}
+
+
+def special_engine(path: str) -> SpecialEngine | None:
+    """The special llama.cpp this model file was made for, if it is of such a kind."""
+    try:
+        return SPECIAL_ENGINES.get(gguf.cached_info(path).architecture)
+    except (OSError, ValueError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -97,6 +125,8 @@ class ModelSpec:
     speculative: bool = False         # draft from repeated text (ngram-mod); no extra VRAM
     mmproj: str | None = None         # vision projector GGUF
     gpu: int | None = None            # pin to one GPU; None = every GPU
+    loops: int | None = None          # looped models: passes through the middle layers
+    sampling: list[str] = field(default_factory=list)
     extra_flags: list[str] = field(default_factory=list)
     ttl: int = DEFAULT_TTL            # idle unload seconds; 0 = never
     health_timeout: int = 120         # healthCheckTimeout; big models need more
@@ -128,6 +158,8 @@ class ModelSpec:
             lines.append("--spec-type ngram-mod")
         if self.mtype == ModelType.GEMMA:
             lines.append(" ".join(GOOGLE_GEMMA_SAMPLING))
+        elif self.sampling:
+            lines.append(" ".join(self.sampling))
         if self.extra_flags:
             lines.append(" ".join(self.extra_flags))
         return lines
@@ -267,7 +299,7 @@ _WHOLE_CONTEXT_EVERY = {"gemma2": 2, "gemma3": 6, "gpt-oss": 2}
 SERVER_SLOTS, UBATCH = 4, 512       # llama-server's defaults
 
 
-def estimate_kv_mb(info: gguf.ModelInfo, ctx: int, kv_quant: bool = True) -> int:
+def estimate_kv_mb(info: gguf.ModelInfo, ctx: int, kv_quant: bool = True, loops: int | None = None) -> int:
     """
     Size of the attention cache for this context. In many models most layers only see
     the last few hundred tokens, or keep no cache at all, which makes a long context cheap.
@@ -277,6 +309,14 @@ def estimate_kv_mb(info: gguf.ModelInfo, ctx: int, kv_quant: bool = True) -> int
 
     def fact(key: str):
         return info.metadata.get(f"{info.architecture}.{key}")
+    kinds = fact("layer_pattern")
+    if info.max_loops and isinstance(kinds, str):       # "*" is a layer with a cache; looped ones have one per loop
+        first = int(fact("input_layer_count") or 0)
+        looped = range(first, first + int(fact("recurrent_layer_count") or 0))
+        caches = sum((loops or DEFAULT_LOOPS) if layer in looped else 1
+                     for layer, kind in enumerate(kinds) if kind == "*")
+        size = (info.key_length or info.embedding // info.heads) * (info.kv_heads or info.heads)
+        return math.ceil(2 * caches * size * ctx * (1.0625 if kv_quant else 2) / 1024 / 1024) + 150
     kv_heads = fact("attention.head_count_kv")
     heads = kv_heads if isinstance(kv_heads, list) and len(kv_heads) == info.layers else \
         [info.kv_heads or info.heads] * info.layers
@@ -329,12 +369,20 @@ def apply_type_defaults(spec: ModelSpec, vram_mb: int | None = None, gpus: int =
             spec.mtype = ModelType.DENSE
         if info.context_length:
             spec.ctx = min(spec.ctx, info.context_length)
+        spec.sampling = SAMPLING.get(info.architecture, [])
+        if info.max_loops:
+            spec.jinja = True
+            given = re.search(r"num_loops=int:(\d+)", " ".join(spec.extra_flags))
+            spec.loops = int(given.group(1)) if given else min(spec.loops or DEFAULT_LOOPS, info.max_loops)
+            if not given:
+                spec.extra_flags = [*spec.extra_flags, "--override-kv",
+                                    f"{info.architecture}.num_loops=int:{spec.loops}"]
     moe = info.is_moe if info else spec.mtype == ModelType.MOE
     if moe:
         spec.jinja = True
     if vram_mb and info:
         need = (info.file_bytes // (1024 * 1024) + COMPUTE_MB * gpus
-                + estimate_kv_mb(info, spec.ctx, spec.kv_quant))
+                + estimate_kv_mb(info, spec.ctx, spec.kv_quant, spec.loops))
         budget = vram_mb - HEADROOM_MB * gpus
         if need > budget:
             spec.health_timeout = max(spec.health_timeout, 300)

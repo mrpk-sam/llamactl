@@ -24,6 +24,7 @@ class ModelRow:
     server: bool = True             # runs llama-server, so llamactl can tune it
     thinking: bool = True           # not switched off
     helper: bool = False            # a draft model is in use
+    loops: int | None = None        # set in its command; None: ordinary model, or the file decides
     keep: bool = False              # loaded at the start and never unloaded for being idle
     flags: list[str] = field(default_factory=list)      # its choices to keep on another server, quoted
     configured: bool = True         # False: only a file in the models folder
@@ -69,7 +70,7 @@ def reload_warning(plan: installer.InstallPlan, det: detect.Detected) -> str | N
 
 
 # What makes a model answer the way its owner set it up; placement and ports are not part of that.
-_KEPT_FLAGS = ("--mmproj", "--chat-template-kwargs", "--spec-type",
+_KEPT_FLAGS = ("--mmproj", "--chat-template-kwargs", "--spec-type", *swapconfig.OVERRIDE,
                *swapconfig.THINKING, *swapconfig.HELPER, *swapconfig.HELPER_LAYERS)
 
 
@@ -110,7 +111,7 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
         row.ctx = _option(words[server:], "-c", "--ctx-size")
         flags = (swapconfig.split_command(cmd) or ("", ""))[1]
         row.thinking, row.helper = not swapconfig.thinking_off(flags), swapconfig.uses_helper(flags)
-        row.keep = swapconfig.kept_loaded(document, name)
+        row.loops, row.keep = swapconfig.loops(flags), swapconfig.kept_loaded(document, name)
         row.flags = _kept_flags(words[server:])
         row.n_cpu_moe = _option(cmd.split(), "--n-cpu-moe", "-ncmoe")
         env = dict(str(e).split("=", 1) for e in entry.get("env") or [] if "=" in str(e))
@@ -120,6 +121,21 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
         except OSError:
             pass
     return rows
+
+
+def special_no_more(plan: installer.InstallPlan, server_bin: str) -> list[str]:
+    """Models still on a llama.cpp of their own although this one can load them too."""
+    names = []
+    try:
+        for name, entry in (swapconfig.load(plan.config_path).get("models") or {}).items():
+            words, path = manage.server_command(str(entry.get("cmd", "")) if isinstance(entry, dict) else "")
+            engine = cfg.special_engine(path) if words else None
+            if engine and str(installer.special_folder(plan, engine)) in " ".join(words) \
+                    and installer.can_load(server_bin, engine.architecture):
+                names.append(str(name))
+    except (OSError, ValueError):
+        pass
+    return names
 
 
 def available_models(plan: installer.InstallPlan) -> list[ModelRow]:
@@ -172,6 +188,18 @@ def instance_note(item: cfg.ConcurrencyInstance) -> tuple[bool, str]:
     return True, text + "Fits on this GPU."
 
 
+def engine_question(plan: installer.InstallPlan, det: detect.Detected, path: str) -> tuple[bool, str]:
+    """(can this model run, what to ask before building the llama.cpp it needs); no text if it needs none."""
+    plan.adding = path
+    if not installer.missing_engines(plan):
+        return True, ""
+    checks = installer.Checks()
+    installer.check_build(plan, det, checks)
+    if checks.problems:
+        return False, "This model needs its own llama.cpp, which can't be built here: " + "; ".join(checks.problems)
+    return True, "\n".join([*checks.notes, *checks.warnings, "Compiling takes 5 to 30 minutes."])
+
+
 def make_spec(det: detect.Detected, path: str, name: str = "", ctx: int = cfg.DEFAULT_CTX, gpu: int | None = None,
               **options) -> cfg.ModelSpec:
     """Settings for a model file on this machine's GPUs, or on one of them."""
@@ -184,7 +212,7 @@ def make_spec(det: detect.Detected, path: str, name: str = "", ctx: int = cfg.DE
     return cfg.apply_type_defaults(spec, sum(g.vram_mb or 0 for g in gpus) or None, max(1, len(gpus)))
 
 
-def context_note(row: ModelRow, ctx: int, det: detect.Detected) -> tuple[bool, str]:
+def context_note(row: ModelRow, ctx: int, det: detect.Detected, loops: int | None = None) -> tuple[bool, str]:
     """(is it fine, what this context means) for a configured model: its limit and the memory it takes."""
     if ctx < 512:
         return False, "Use at least 512."
@@ -197,7 +225,7 @@ def context_note(row: ModelRow, ctx: int, det: detect.Detected) -> tuple[bool, s
     gpus = [g for g in det.gpus if not row.gpu.isdigit() or g.index == int(row.gpu)]
     if not gpus:
         return True, ""
-    need = info.file_bytes // 1024 ** 2 + cfg.COMPUTE_MB * len(gpus) + cfg.estimate_kv_mb(info, ctx)
+    need = info.file_bytes // 1024 ** 2 + cfg.COMPUTE_MB * len(gpus) + cfg.estimate_kv_mb(info, ctx, loops=loops or (loop_range(row) or (None,))[0])
     have = sum(g.vram_mb or 0 for g in gpus)
     text = f"Needs up to about {need / 1024:.1f} GB; the GPU memory is {have / 1024:.1f} GB."
     if need <= have - cfg.HEADROOM_MB * len(gpus):
@@ -219,6 +247,26 @@ def can_think(row: ModelRow) -> bool:
         return gguf.cached_info(row.path).can_think
     except (OSError, ValueError):
         return False
+
+
+def loop_range(row: ModelRow) -> tuple[int, int] | None:
+    """(loops now, most possible) for a looped model such as Dory, or None."""
+    try:
+        info = gguf.cached_info(row.path)
+    except (OSError, ValueError):
+        return None
+    now = row.loops or info.metadata.get(f"{info.architecture}.num_loops") or info.max_loops
+    return (int(now), info.max_loops) if info.max_loops else None
+
+
+def loops_setting(row: ModelRow, loops: int) -> str:
+    """How llama-server wants it. ValueError if the model can't do that."""
+    allowed = loop_range(row)
+    if not allowed:
+        raise ValueError(f"{row.name} is not a looped model")
+    if not 1 <= loops <= allowed[1]:
+        raise ValueError(f"{row.name} can do 1 to {allowed[1]} loops")
+    return f"{gguf.cached_info(row.path).architecture}.num_loops=int:{loops}"
 
 
 @dataclass
@@ -295,10 +343,12 @@ def try_helper(plan: installer.InstallPlan, row: ModelRow, changes: dict, log, r
 def edit_model(plan: installer.InstallPlan, row: ModelRow, changes: dict, save, log=print,
                report: progress.Report | None = None, ask: Callable[[str], bool] = lambda question: True) -> bool:
     """
-    Change a model's settings: `changes` may hold ctx (int), thinking (bool), helper
-    (bool) and keep (bool: stay loaded). `save` is called with the settings to write.
+    Change a model's settings: `changes` may hold ctx (int), loops (int), thinking (bool),
+    helper (bool) and keep (bool: stay loaded). `save` is called with the settings to write.
     """
     values = {key: value for key, value in changes.items() if key != "helper"}
+    if "loops" in values:
+        values["loops"] = loops_setting(row, values["loops"])
     if changes.get("helper") is False:
         values["helper"] = ""
     elif changes.get("helper"):

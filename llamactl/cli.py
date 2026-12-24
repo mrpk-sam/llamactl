@@ -204,6 +204,8 @@ def cmd_engine(args) -> int:
               f"point its command at {current}")
     else:
         print("Models use it from their next load. Undo with: sudo llamactl rollback")
+    for name in [] if args.dry_run else ops.special_no_more(plan, current):
+        print(f"This llama.cpp can run {name} by itself now. To switch, point its command at {current}")
     return 0
 
 
@@ -288,13 +290,17 @@ def cmd_models(args) -> int:
             print(f"'{args.name}' is not in the config")
             return 1
         changes = {name: value for name, value in (("ctx", args.ctx), ("thinking", args.thinking),
-                                                   ("helper", args.helper), ("keep", args.keep_loaded)) if value is not None}
+                                                   ("helper", args.helper), ("keep", args.keep_loaded),
+                                                   ("loops", args.loops)) if value is not None}
         if not changes:
-            print("say what to change: --ctx, --thinking, --helper or --keep-loaded")
+            print("say what to change: --ctx, --thinking, --helper, --keep-loaded or --loops")
             return 1
-        if args.ctx is not None:
-            fine, note = ops.context_note(row, args.ctx, det)
-            print(note or f"{args.name}: context {row.ctx or 'not set'} -> {args.ctx}")
+        if args.loops is not None:
+            ops.loops_setting(row, args.loops)
+        ctx = args.ctx if args.ctx is not None else int(row.ctx) if args.loops and row.ctx.isdigit() else None
+        if ctx is not None:
+            fine, note = ops.context_note(row, ctx, det, args.loops)
+            print(note or f"{args.name}: context {row.ctx or 'not set'} -> {ctx}")
             if not fine:
                 return 1
         if args.thinking is not None and not ops.can_think(row):
@@ -346,12 +352,27 @@ def cmd_models(args) -> int:
         print(f"file not found: {args.mmproj}")
         return 1
     spec = ops.make_spec(det, path, args.name or "", args.ctx, args.gpu, ttl=args.ttl, speculative=args.speculative,
-                         mmproj=args.mmproj, n_cpu_moe=args.n_cpu_moe)
+                         mmproj=args.mmproj, n_cpu_moe=args.n_cpu_moe, loops=args.loops)
+    if args.loops is not None:
+        ops.loops_setting(ops.ModelRow(spec.name, path=path), args.loops)
+    possible, question = ops.engine_question(plan, det, path)
+    if question:
+        print(question)
+        later = f"The model file is at {path}; add it later with: sudo llamactl models add {path}"
+        if not possible or not (args.dry_run or confirm("Build it?", args)):
+            print(later)
+            return 1
+        if not args.dry_run:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        r = inst.Runner(args.dry_run, title=f"engine for {spec.name}", report=watched())
+        if not inst.build_missing(plan, r).ok:
+            print(later)
+            return 1
     if not args.dry_run and not confirm_reload(plan, det, args):
         print(f"The model file is at {path}; add it later with: sudo llamactl models add {path}")
         return 1
-    ok = swapconfig.add_model(plan.config_path, spec, plan.server_bin,
-                              cfg.server_features(plan.server_bin), **common)
+    server = inst.server_for(plan, path)
+    ok = swapconfig.add_model(plan.config_path, spec, server, cfg.server_features(server), **common)
     if not ok:
         return 1
     if spec.n_cpu_moe and args.n_cpu_moe is None:
@@ -506,6 +527,8 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--mmproj", help="vision projector file, for image input")
     add.add_argument("--speculative", action="store_true",
                      help="draft from text already seen; faster edits and code, same answers")
+    add.add_argument("--loops", type=int, help=f"looped models such as Dory: more is better and slower "
+                                               f"(default {cfg.DEFAULT_LOOPS})")
     add.add_argument("--models-dir", help="download here instead")
     add.add_argument("--dry-run", action="store_true")
     add.add_argument("-y", "--yes", action="store_true")
@@ -515,6 +538,7 @@ def build_parser() -> argparse.ArgumentParser:
     on_off = {"type": _on_off, "metavar": "on|off"}
     edit.add_argument("--thinking", help="let the model think before it answers", **on_off)
     edit.add_argument("--keep-loaded", help="load it at startup and never unload it for being idle", **on_off)
+    edit.add_argument("--loops", type=int, help="looped models such as Dory: more is better and slower")
     edit.add_argument("--helper", help="draft with a small helper model; tested here first, kept if it is faster",
                       **on_off)
     edit.add_argument("--dry-run", action="store_true")
