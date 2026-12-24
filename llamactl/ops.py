@@ -24,6 +24,7 @@ class ModelRow:
     server: bool = True             # runs llama-server, so llamactl can tune it
     thinking: bool = True           # not switched off
     helper: bool = False            # a draft model is in use
+    keep: bool = False              # loaded at the start and never unloaded for being idle
     flags: list[str] = field(default_factory=list)      # its choices to keep on another server, quoted
     configured: bool = True         # False: only a file in the models folder
 
@@ -96,7 +97,8 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
         return [ModelRow(i.name, (i.estimated_model_mb or 0) * 1024 ** 2 or None, str(i.model.ctx),
                          str(i.resolved_n_cpu_moe() or ""), str(i.gpu_index), i.model.path) for i in plan.instances]
     rows = []
-    for name, entry in (swapconfig.load(plan.config_path).get("models") or {}).items():
+    document = swapconfig.load(plan.config_path)
+    for name, entry in (document.get("models") or {}).items():
         row = ModelRow(str(name))
         rows.append(row)
         cmd = str(entry.get("cmd", "")) if isinstance(entry, dict) else ""
@@ -108,6 +110,7 @@ def model_rows(plan: installer.InstallPlan) -> list[ModelRow]:
         row.ctx = _option(words[server:], "-c", "--ctx-size")
         flags = (swapconfig.split_command(cmd) or ("", ""))[1]
         row.thinking, row.helper = not swapconfig.thinking_off(flags), swapconfig.uses_helper(flags)
+        row.keep = swapconfig.kept_loaded(document, name)
         row.flags = _kept_flags(words[server:])
         row.n_cpu_moe = _option(cmd.split(), "--n-cpu-moe", "-ncmoe")
         env = dict(str(e).split("=", 1) for e in entry.get("env") or [] if "=" in str(e))
@@ -292,18 +295,21 @@ def try_helper(plan: installer.InstallPlan, row: ModelRow, changes: dict, log, r
 def edit_model(plan: installer.InstallPlan, row: ModelRow, changes: dict, save, log=print,
                report: progress.Report | None = None, ask: Callable[[str], bool] = lambda question: True) -> bool:
     """
-    Change a model's settings: `changes` may hold ctx (int), thinking (bool) and helper
-    (bool). `save` is called with the settings to write.
+    Change a model's settings: `changes` may hold ctx (int), thinking (bool), helper
+    (bool) and keep (bool: stay loaded). `save` is called with the settings to write.
     """
     values = {key: value for key, value in changes.items() if key != "helper"}
     if changes.get("helper") is False:
         values["helper"] = ""
     elif changes.get("helper"):
-        helper = try_helper(plan, row, dict(values), log, report, ask)
+        helper = try_helper(plan, row, {k: v for k, v in values.items() if k != "keep"}, log, report, ask)
         if helper:
             values["helper"] = helper
         elif not values:
             return False
+    if values.get("keep") and Path(installer.SYSTEMD_DIR, "llamactl-idle-cleanup.timer").exists():
+        log("WARNING: the idle cleanup timer still unloads every model; turn it off with: "
+            "systemctl disable --now llamactl-idle-cleanup.timer")
     return bool(save(**values))
 
 

@@ -288,9 +288,9 @@ def cmd_models(args) -> int:
             print(f"'{args.name}' is not in the config")
             return 1
         changes = {name: value for name, value in (("ctx", args.ctx), ("thinking", args.thinking),
-                                                   ("helper", args.helper)) if value is not None}
+                                                   ("helper", args.helper), ("keep", args.keep_loaded)) if value is not None}
         if not changes:
-            print("say what to change: --ctx, --thinking or --helper")
+            print("say what to change: --ctx, --thinking, --helper or --keep-loaded")
             return 1
         if args.ctx is not None:
             fine, note = ops.context_note(row, args.ctx, det)
@@ -509,11 +509,12 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--models-dir", help="download here instead")
     add.add_argument("--dry-run", action="store_true")
     add.add_argument("-y", "--yes", action="store_true")
-    edit = ms.add_parser("edit", help="change a model's context length, thinking or helper model")
+    edit = ms.add_parser("edit", help="change a model's context length, thinking, helper model or idle unloading")
     edit.add_argument("name")
     edit.add_argument("--ctx", type=int, help="new context length")
     on_off = {"type": _on_off, "metavar": "on|off"}
     edit.add_argument("--thinking", help="let the model think before it answers", **on_off)
+    edit.add_argument("--keep-loaded", help="load it at startup and never unload it for being idle", **on_off)
     edit.add_argument("--helper", help="draft with a small helper model; tested here first, kept if it is faster",
                       **on_off)
     edit.add_argument("--dry-run", action="store_true")

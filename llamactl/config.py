@@ -39,6 +39,7 @@ class DeploymentMode(str, Enum):
 
 # Sensible defaults; all overridable per-model in the TUI.
 DEFAULT_CTX = 16384
+DEFAULT_TTL = 600
 GOOGLE_GEMMA_SAMPLING = ["--temp", "1.0", "--top-p", "0.95", "--top-k", "64"]
 
 
@@ -97,7 +98,7 @@ class ModelSpec:
     mmproj: str | None = None         # vision projector GGUF
     gpu: int | None = None            # pin to one GPU; None = every GPU
     extra_flags: list[str] = field(default_factory=list)
-    ttl: int = 600                    # idle unload seconds; 0 = never
+    ttl: int = DEFAULT_TTL            # idle unload seconds; 0 = never
     health_timeout: int = 120         # healthCheckTimeout; big models need more
 
     def flag_lines(self, features: ServerFeatures | None = None) -> list[str]:

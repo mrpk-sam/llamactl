@@ -258,6 +258,10 @@ class EditModel(ModalScreen[dict | None]):
             yield Static(id="cost")
             yield Tick("Thinking", self.row.thinking, id="thinking",
                            tooltip="Off: quicker replies. On: better at hard questions")
+            yield Tick("Keep loaded", self.row.keep, id="keep",
+                           tooltip="Loads when the machine starts and stays loaded until another model needs the GPU")
+            yield Static(Text("Loads at startup and never unloads for being idle. Another model can still "
+                              "take its place until you use this one again.", DIM), id="keep-note")
             yield Tick("Helper model", self.row.helper, id="helper", disabled=not self.row.helper,
                            tooltip="A small model that guesses ahead; the answers stay as good")
             yield Static(id="helper-note")
@@ -310,9 +314,9 @@ class EditModel(ModalScreen[dict | None]):
         if self.query_one("#save", Button).disabled:
             return
         new = {"ctx": self._value() or None, "thinking": self.query_one("#thinking", Checkbox).value,
-               "helper": self.query_one("#helper", Checkbox).value}
+               "helper": self.query_one("#helper", Checkbox).value, "keep": self.query_one("#keep", Checkbox).value}
         old = {"ctx": int(self.row.ctx) if self.row.ctx.isdigit() else None, "thinking": self.row.thinking,
-               "helper": self.row.helper}
+               "helper": self.row.helper, "keep": self.row.keep}
         self.dismiss({key: value for key, value in new.items() if value != old[key]})
 
     @on(Button.Pressed, "#cancel")
@@ -662,6 +666,7 @@ class LlamactlApp(App):
     #results { height: 1fr; min-height: 5; max-height: 16; }
     #cost { height: auto; min-height: 1; color: $text-muted; }
     #helper-note { height: auto; min-height: 2; padding: 0 1; }
+    #keep-note { height: auto; padding: 0 1; }
     EditModel Checkbox { border: none; padding: 0; height: 1; }
     #hint { color: $text-muted; height: auto; }
     #options { height: auto; }

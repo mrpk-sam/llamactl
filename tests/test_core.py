@@ -161,6 +161,24 @@ class SwapConfigTests(Sandbox):
         swapconfig.set_n_cpu_moe(str(self.path), "chat", 9, log=self.log.append)
         self.assertEqual(self.path.read_text(), LIVE_CONFIG.replace("--n-cpu-moe 6", "--n-cpu-moe 9"))
 
+    def test_keep_loaded_goes_on_and_off(self):
+        plan = installer.InstallPlan(config_path=str(self.path))
+
+        def keep(on):
+            self.assertTrue(swapconfig.edit_model(str(self.path), "chat", keep=on, log=self.log.append))
+            return parse(self.path.read_text()), ops.model_rows(plan)[0].keep
+        self.assertFalse(ops.model_rows(plan)[0].keep)
+        config_now, shown = keep(True)
+        self.assertEqual((config_now["models"]["chat"]["ttl"], config_now["hooks"], shown),
+                         (0, {"on_startup": {"preload": ["chat"]}}, True))
+        self.assertIn("# the main one", self.path.read_text())
+        self.assertEqual((keep(False)[1], self.path.read_text()), (False, LIVE_CONFIG))
+        self.path.write_text(LIVE_CONFIG + "hooks:\n  on_startup:\n    preload: [other]\n")
+        self.assertEqual(keep(True)[0]["hooks"]["on_startup"]["preload"], ["other", "chat"])
+        self.assertIn("other also loads", "\n".join(self.log))
+        swapconfig.remove_model(str(self.path), "chat", log=self.log.append)
+        self.assertEqual(parse(self.path.read_text())["hooks"]["on_startup"]["preload"], ["other"])
+
     def test_rejected_config_is_not_saved_and_the_key_is_not_shown(self):
         env = self.dir / "key.env"
         env.write_text("LLAMA_SWAP_API_KEY=topsecretvalue\n")
@@ -547,12 +565,14 @@ class AppTests(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("e")
                 await pilot.pause(0.2)
                 pilot.app.screen.query_one("#new-ctx").value = "32768"
+                pilot.app.screen.query_one("#keep").value = True
                 await pilot.press("enter")
                 await pilot.pause(0.5)
                 change.assert_not_called()              # chat is loaded, so it asks first
                 await pilot.press("y")
                 await pilot.pause(0.3)
                 self.assertEqual((change.call_args.args[1], change.call_args.kwargs["ctx"]), ("chat", 32768))
+                self.assertTrue(change.call_args.kwargs["keep"])
                 self.assertNotIn("helper", change.call_args.kwargs)
 
     async def test_choosing_a_model_for_each_gpu(self):
@@ -859,8 +879,8 @@ class HelperTests(Sandbox):
                                   self.log.append, ask=ask)
 
     def test_the_helper_is_kept_only_if_it_is_faster_here(self):
-        self.assertTrue(self.edit([20.0, 40.0], {"helper": True, "ctx": 4096}))
-        self.assertEqual(self.saved, [{"ctx": 4096, "helper": "/h.gguf"}])
+        self.assertTrue(self.edit([20.0, 40.0], {"helper": True, "ctx": 4096, "keep": True}))
+        self.assertEqual(self.saved, [{"ctx": 4096, "keep": True, "helper": "/h.gguf"}])
         for command in self.ran:                                    # tested with the settings it will have
             self.assertEqual(command[command.index("-c") + 1], "4096")
             self.assertIn("--n-cpu-moe", command)

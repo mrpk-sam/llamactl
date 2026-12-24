@@ -145,6 +145,7 @@ def remove_model(path: str, name: str, swap_bin: str | None = None, env_file: st
         members = group.get("members") if isinstance(group, dict) else None
         if members and name in members:
             members.remove(name)
+    _set_preload(document, name, False)
     return _commit(path, document, f"remove model {name}", swap_bin, env_file, log, dry_run)
 
 
@@ -212,10 +213,46 @@ def change_command(cmd: str, ctx: int | None = None, thinking: bool | None = Non
     return server + flags
 
 
+def _preload(document) -> list:
+    """The models llama-swap loads when it starts, and again after a config change."""
+    try:
+        return document["hooks"]["on_startup"]["preload"] or []
+    except (KeyError, TypeError):
+        return []
+
+
+def _set_preload(document, name: str, on: bool) -> None:
+    names = _preload(document)
+    if on and name not in names:
+        place = document
+        for key in ("hooks", "on_startup"):
+            if not isinstance(place.get(key), dict):
+                place[key] = CommentedMap()
+            place = place[key]
+        if names:
+            names.append(name)
+        else:
+            place["preload"] = [name]
+    elif not on and name in names:
+        names.remove(name)
+        if not names:                       # leave no empty sections behind
+            del document["hooks"]["on_startup"]["preload"]
+            if not document["hooks"]["on_startup"]:
+                del document["hooks"]["on_startup"]
+            if not document["hooks"]:
+                del document["hooks"]
+
+
+def kept_loaded(document, name: str) -> bool:
+    """Loaded at the start and never unloaded for being idle."""
+    ttl = document["models"][name].get("ttl", -1)
+    return name in _preload(document) and (document.get("globalTTL", 0) if ttl == -1 else ttl) == 0
+
+
 def edit_model(path: str, name: str, ctx: int | None = None, thinking: bool | None = None,
-               helper: str | None = None, swap_bin: str | None = None, env_file: str | None = None,
-               log=print, dry_run: bool = False) -> bool:
-    """Change some settings in one model's command; see change_command."""
+               helper: str | None = None, keep: bool | None = None, swap_bin: str | None = None,
+               env_file: str | None = None, log=print, dry_run: bool = False) -> bool:
+    """Change some of one model's settings; see change_command. `keep`: stay loaded."""
     document = load(path)
     entry = (document.get("models") or {}).get(name)
     if not isinstance(entry, dict) or "cmd" not in entry:
@@ -226,13 +263,23 @@ def edit_model(path: str, name: str, ctx: int | None = None, thinking: bool | No
     except ValueError as error:
         log(f"'{name}': {error}")
         return False
-    if new == str(entry["cmd"]):
+    if keep == kept_loaded(document, name):
+        keep = None
+    if new == str(entry["cmd"]) and keep is None:
         log(f"{name} already has these settings")
         return True
-    entry["cmd"] = LiteralScalarString(new) if "\n" in new else new
+    if new != str(entry["cmd"]):
+        entry["cmd"] = LiteralScalarString(new) if "\n" in new else new
+    if keep is not None:
+        others = [str(other) for other in _preload(document) if other != name]
+        if keep and others:
+            log(f"{', '.join(others)} also loads at the start; if they don't fit together, {name} is the one that stays")
+        entry["ttl"] = 0 if keep else cfg.DEFAULT_TTL
+        _set_preload(document, name, keep)
     what = ", ".join([f"context {ctx}"] * (ctx is not None)
                      + [f"thinking {'on' if thinking else 'off'}"] * (thinking is not None)
-                     + [f"helper model {'on' if helper else 'off'}"] * (helper is not None))
+                     + [f"helper model {'on' if helper else 'off'}"] * (helper is not None)
+                     + ["kept loaded" if keep else f"unloaded after {cfg.DEFAULT_TTL // 60} idle minutes"] * (keep is not None))
     log(f"{name}: {what}")
     return _commit(path, document, f"{name}: {what}", swap_bin, env_file, log, dry_run)
 

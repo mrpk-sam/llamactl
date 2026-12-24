@@ -59,7 +59,7 @@ off the network.
 | `models list` | Configured models. |
 | `models search <words>` | Search Hugging Face for GGUF models. |
 | `models add <file, link or words>` | Add a model, downloading it if needed. |
-| `models edit <name>` | Change its context length (`--ctx 32768`), `--thinking on\|off` or `--helper on\|off`. |
+| `models edit <name>` | Change its context length (`--ctx 32768`), `--thinking on\|off`, `--helper on\|off` or `--keep-loaded on\|off`. |
 | `models remove <name>` | Remove it from the config. The file is kept. |
 | `models check [names]` | Load each model and ask it something. |
 | `tune <name>` | Find the fastest setting for a mixture-of-experts model that is larger than the GPU. |
@@ -107,6 +107,10 @@ Some models, such as Gemma 4, have a small **helper model** that guesses the nex
 while the big one checks them: the same quality, often much faster. `llamactl models edit
 <name> --helper on` (or `e` in the interface) downloads the right one, compares the speed
 with and without it on your GPUs, and keeps it only if it is faster.
+
+A model is unloaded after 10 idle minutes. `llamactl models edit <name> --keep-loaded on` (or
+`e`) loads it when the machine starts and keeps it, on all the GPUs it uses. Asking for another
+model still takes its place; it comes back the next time you use it.
 
 Downloads continue after an interruption and are checked against Hugging Face's checksum.
 For gated models, set `HF_TOKEN` (`sudo HF_TOKEN=hf_... llamactl models add ...`).
